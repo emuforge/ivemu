@@ -448,13 +448,17 @@ fn cmd_diag(args: &[String]) -> ExitCode {
     let mut gram_vblank_writes = 0u32;
     let mut stic_active_attempts = 0u32;
     let mut max_gram_off = 0u64;
+    type GromCtx = Vec<(usize, u16, u16)>;
+    let mut grom_hi_seen: BTreeMap<(usize, u16), GromCtx> = BTreeMap::new();
     for f in 0..frames {
-        // Press action_top/Enter early to get into gameplay, then idle.
+        // Press action_top/Enter early to get into gameplay, then fly forward (N).
         let mut left = Controller::default();
         if (20..26).contains(&f) || (70..76).contains(&f) {
             left.action_top = true;
         } else if (45..51).contains(&f) || (95..101).contains(&f) {
             left.keypad = 1 << 11;
+        } else if f > 120 {
+            left.disc = Disc::N;
         }
         let frame_start_cyc = console.bus.total_cycles;
         console.run_frame_stepped(Input { left, right: Controller::default() }, &mut |cpu, bus| {
@@ -490,6 +494,34 @@ fn cmd_diag(args: &[String]) -> ExitCode {
                 }
             }
         });
+        if f >= 130 && f % 8 == 0 {
+            for r in 1..11usize {
+                for c in 0..16usize {
+                    let w = console.bus.system_ram[r * 20 + c];
+                    let is_gram = (w & 0x0800) != 0;
+                    let is_csq = !is_gram && (w & 0x1000) != 0;
+                    if !is_gram && !is_csq {
+                        let card = ((w >> 3) & 0xFF) as usize;
+                        if card >= 96 {
+                            let above = console.bus.system_ram[(r - 1) * 20 + c];
+                            let below = console.bus.system_ram[(r + 1) * 20 + c];
+                            let entry = grom_hi_seen.entry((card, w & 0x3FFF)).or_default();
+                            if entry.len() < 3 && !entry.contains(&(c, above, below)) {
+                                entry.push((c, above, below));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !grom_hi_seen.is_empty() {
+        println!("GROM >= 96 seen in BACKTAB (card, word) -> [(col, above, below)]:");
+        for ((card, w), ctx) in &grom_hi_seen {
+            let s: Vec<String> =
+                ctx.iter().map(|(c, a, b)| format!("(c={c:2}, ab={a:04X}, bl={b:04X})")).collect();
+            println!("  GROM[{card:3}] w={w:04X}: {}", s.join(" "));
+        }
     }
     println!(
         "DIAG writes: gram_ok={gram_vblank_writes} gram_dropped={gram_active_attempts} max_gram_cyc={max_gram_off} stic_dropped={stic_active_attempts}"
