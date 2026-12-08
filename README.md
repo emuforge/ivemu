@@ -5,7 +5,10 @@
 An Intellivision emulator in Rust, written from scratch as part of
 [emuforge](https://emuforge.org), with its own EXEC and GROM replacements.
 
-`docs/status.md` says what works today.
+> **Experimental:** ivemu is currently experimental and under active
+> development. Core hardware and many major titles run, while deeper EXEC game
+> engine, audio, and ECS support are still being iterated on. `docs/status.md`
+> says what works today.
 
 - **Documentation:** <https://emuforge.org/emulators/ivemu/docs/>
 - **What games do on it:** <https://emuforge.org/emulators/ivemu/compatibility/>

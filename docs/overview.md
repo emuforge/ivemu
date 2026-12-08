@@ -1,5 +1,9 @@
 # Intellivision games
 
+> **Experimental:** ivemu is currently experimental and under active
+> development. Core hardware and many major titles run, while deeper EXEC game
+> engine, audio, and ECS support are still being iterated on.
+
 ivemu plays Intellivision games from cartridge images (`.int`, `.bin`, `.rom`,
 and `.zip`) with its own open-source EXEC and GROM replacements, so no
 proprietary BIOS file is required. [Status](status.md) says how far along it is.
