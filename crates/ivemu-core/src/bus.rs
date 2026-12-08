@@ -443,10 +443,11 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(40)
             }
-            // $1BBB / $1BBE / $1BBF: EXEC sound-effect / music routines where R5 points to sound
-            // data and the return PC sits on the R6 stack (`PULR R7`). Proven by Q*bert, Lock 'N'
-            // Chase, Loco-Motion, Dracula, Bomb Squad, Body Slam!, Spiker!, Turbo.
-            0x1BBB | 0x1BBE | 0x1BBF => {
+            // $1B95 / $1BBB / $1BBE / $1BBF: EXEC sound-effect / music routines where R5 points to
+            // inline sound/music data and the return PC sits on the R6 stack (`PULR R7`). Proven
+            // by Frogger, Q*bert, Lock 'N' Chase, Loco-Motion, Dracula, Bomb Squad, Body Slam!,
+            // Spiker!, Turbo.
+            0x1B95 | 0x1BBB | 0x1BBE | 0x1BBF => {
                 cpu.r[6] = cpu.r[6].wrapping_sub(1);
                 cpu.r[7] = self.read(cpu.r[6]);
                 cpu.interruptible = true;
@@ -608,38 +609,47 @@ impl Bus {
     }
 
     /// Renders our clean built-in title screen (using the cartridge's title string and year, with
-    /// no console-maker branding) and enters the title wait loop.
+    /// no console-maker branding) and enters the title wait loop. If a `$500C` bit-7 post-title
+    /// hook already rendered a custom title screen into BACKTAB, preserve it.
     fn enter_title_screen(&mut self, cpu: &mut Cp1610) {
+        let came_from_hook = self.exec_state.phase == ExecPhase::PostTitleHook;
+        let hook_drew_backtab =
+            came_from_hook && self.system_ram[..240].iter().any(|&w| (w & 0x3FFF) != 0);
+
         self.exec_state.phase = ExecPhase::TitleScreen;
         self.exec_state.title_frames = 0;
         self.exec_state.active_display = true;
 
-        // Set clean Color Stack mode: dark green/blue background, white text.
-        let _ = self.stic.read(0x21, true);
-        self.stic.write(0x28, 1, true); // Blue
-        self.stic.write(0x29, 0, true);
-        self.stic.write(0x2A, 0, true);
-        self.stic.write(0x2B, 0, true);
-        self.stic.write(0x2C, 1, true); // Blue border
-        self.stic.write(0x20, 0, true); // Enable display
+        if !hook_drew_backtab {
+            // Set clean Color Stack mode: dark blue background, white text.
+            let _ = self.stic.read(0x21, true);
+            self.stic.write(0x28, 1, true); // Blue
+            self.stic.write(0x29, 0, true);
+            self.stic.write(0x2A, 0, true);
+            self.stic.write(0x2B, 0, true);
+            self.stic.write(0x2C, 1, true); // Blue border
+            self.stic.write(0x20, 0, true); // Enable display
 
-        // Clear BACKTAB to space (card 0, white fg).
-        for cell in &mut self.system_ram[..240] {
-            *cell = 0x0007;
-        }
+            // Clear BACKTAB to space (card 0, white fg).
+            for cell in &mut self.system_ram[..240] {
+                *cell = 0x0007;
+            }
 
-        let title_ptr = self.exec_state.header.title_ptr;
-        let (year, title, _) = if title_ptr >= 0x4800 {
-            exec::read_title_string(|a| self.read(a), title_ptr)
+            let title_ptr = self.exec_state.header.title_ptr;
+            let (year, title, _) = if title_ptr >= 0x4800 {
+                exec::read_title_string(|a| self.read(a), title_ptr)
+            } else {
+                (1979, String::from("INTELLIVISION"), 0)
+            };
+
+            let display_title = if title.trim().is_empty() { "CARTRIDGE" } else { title.trim() };
+            self.draw_backtab_text(4, display_title, 7); // White
+            let year_line = format!("{year}");
+            self.draw_backtab_text(6, &year_line, 6); // Yellow
+            self.draw_backtab_text(9, "PRESS ANY KEY", 3); // Tan
         } else {
-            (1979, String::from("INTELLIVISION"), 0)
-        };
-
-        let display_title = if title.is_empty() { "CARTRIDGE" } else { title.as_str() };
-        self.draw_backtab_text(4, display_title, 7); // White
-        let year_line = format!("{year}");
-        self.draw_backtab_text(6, &year_line, 6); // Yellow
-        self.draw_backtab_text(9, "PRESS ANY KEY", 3); // Tan
+            self.stic.write(0x20, 0, true); // Keep custom title screen enabled
+        }
 
         self.system_ram[0x00F0] = 0x5000;
         cpu.r[6] = 0x02F1;
