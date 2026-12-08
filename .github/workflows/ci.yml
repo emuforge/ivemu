@@ -1,0 +1,20 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  # The Linux packages and the Android app, published as a pre-release for each commit to main.
+  release:
+    needs: emulator
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+    # emuforge's key for the Android app, used only for a push to main.
+    secrets: inherit
