@@ -322,8 +322,8 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(20 + u32::from(count) * 18)
             }
-            // $1738 / $1739: Zero R0 words starting at R4 (count in R0, dst in R4). Proven by
-            // Astrosmash, BurgerTime, Auto Racing, Popeye, Star Wars ESB, and Las Vegas Roulette.
+            // $1738 / $1739: Zero R0 words starting at R4 (falls into $1741 FILLMEM with R1 = 0).
+            // Preserves R0 (count) so callers can loop without reloading R0; advances R4 by count.
             0x1738 | 0x1739 => {
                 let count = cpu.r[0];
                 let mut dst = cpu.r[4];
@@ -331,7 +331,7 @@ impl Bus {
                     self.write(dst, 0);
                     dst = dst.wrapping_add(1);
                 }
-                cpu.r[0] = 0;
+                cpu.r[1] = 0;
                 cpu.r[4] = dst;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
@@ -339,6 +339,8 @@ impl Bus {
                 Some(20 + u32::from(count) * 16)
             }
             // $1741 / $1742: Fill R0 words starting at R4 with value in R1.
+            // Preserves R0 and R1 (verified by River Raid's 12-row BACKTAB clear loop at $5221);
+            // advances R4 by count.
             0x1741 | 0x1742 => {
                 let count = cpu.r[0];
                 let val = cpu.r[1];
@@ -347,7 +349,6 @@ impl Bus {
                     self.write(dst, val);
                     dst = dst.wrapping_add(1);
                 }
-                cpu.r[0] = 0;
                 cpu.r[4] = dst;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
