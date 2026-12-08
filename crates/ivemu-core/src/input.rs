@@ -79,6 +79,31 @@ impl Disc {
         }
     }
 
+    /// Returns the EXEC 16-direction compass index (`0..=15`, counter-clockwise starting from
+    /// East: `E=0`, `N=4`, `W=8`, `S=12`) passed in `R0` to `$035D` disc callbacks.
+    #[must_use]
+    pub const fn exec_dir(self) -> Option<u16> {
+        match self {
+            Self::Neutral => None,
+            Self::E => Some(0),
+            Self::Ene => Some(1),
+            Self::Ne => Some(2),
+            Self::Nne => Some(3),
+            Self::N => Some(4),
+            Self::Nnw => Some(5),
+            Self::Nw => Some(6),
+            Self::Wnw => Some(7),
+            Self::W => Some(8),
+            Self::Wsw => Some(9),
+            Self::Sw => Some(10),
+            Self::Ssw => Some(11),
+            Self::S => Some(12),
+            Self::Sse => Some(13),
+            Self::Se => Some(14),
+            Self::Ese => Some(15),
+        }
+    }
+
     /// Computes an 8-way disc direction from cardinal D-pad booleans.
     #[must_use]
     pub const fn from_dpad(up: bool, down: bool, left: bool, right: bool) -> Self {

@@ -34,6 +34,10 @@ pub const TITLE_IDLE_LOOP: u16 = 0x1FE8;
 pub const EXEC_MAIN_LOOP: u16 = 0x1FEC;
 /// Return trampoline after an EXEC-invoked game callback (`JR R5`).
 pub const CALLBACK_RETURN: u16 = 0x1FF0;
+/// Native CP1610 epilogue for `$17C1` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R7`).
+pub const RESTORE_R1_R4: u16 = 0x1FF4;
+/// Native CP1610 epilogue for `$17C0` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R0; PULR R7`).
+pub const RESTORE_R0_R4: u16 = 0x1FFA;
 
 /// Builds the 4096-word native CP1610 ROM image for our built-in EXEC (`$1000`–`$1FFF`).
 #[must_use]
@@ -104,6 +108,21 @@ pub fn build_exec_rom() -> Box<[u16; 4096]> {
     // $1FF0: Return point for EXEC-invoked callbacks.
     rom[0x0FF0] = 0x0034;
 
+    // $1FF4..$1FF8: Native CP1610 restore epilogue pushed by `$17C1`.
+    rom[0x0FF4] = 0x02B4; // PULR R4
+    rom[0x0FF5] = 0x02B3; // PULR R3
+    rom[0x0FF6] = 0x02B2; // PULR R2
+    rom[0x0FF7] = 0x02B1; // PULR R1
+    rom[0x0FF8] = 0x02B7; // PULR R7
+
+    // $1FFA..$1FFF: Native CP1610 restore epilogue pushed by `$17C0`.
+    rom[0x0FFA] = 0x02B4; // PULR R4
+    rom[0x0FFB] = 0x02B3; // PULR R3
+    rom[0x0FFC] = 0x02B2; // PULR R2
+    rom[0x0FFD] = 0x02B1; // PULR R1
+    rom[0x0FFE] = 0x02B0; // PULR R0
+    rom[0x0FFF] = 0x02B7; // PULR R7
+
     rom
 }
 
@@ -171,6 +190,12 @@ pub struct ExecState {
     pub pending_callback: Option<u16>,
     /// Scheduled EXEC timer/process callbacks: `(target_addr, remaining_ticks)`.
     pub timers: [(u16, u16); 8],
+    /// Periodic `$5002` cartridge process table entries: `(addr, period, countdown)`.
+    pub procs: [(u16, u16, u16); 8],
+    /// Pending process callbacks queued for execution in the current 20 Hz tick.
+    pub pending_procs: [u16; 8],
+    /// Number of valid entries in `pending_procs`.
+    pub pending_proc_len: u8,
     /// Unhandled EXEC entry points observed during execution (diagnostic only, not saved).
     pub unhandled_calls: Vec<(u16, u32)>,
 }
@@ -189,7 +214,67 @@ impl ExecState {
         self.active_display = true;
         self.pending_callback = None;
         self.timers = [(0, 0); 8];
+        self.procs = [(0, 0, 0); 8];
+        self.pending_procs = [0; 8];
+        self.pending_proc_len = 0;
         self.unhandled_calls.clear();
+    }
+
+    /// Loads periodic process entries from the cartridge's `$5002` process table.
+    pub fn init_procs(&mut self, entries: [(u16, u16); 8]) {
+        self.procs = [(0, 0, 0); 8];
+        self.pending_procs = [0; 8];
+        self.pending_proc_len = 0;
+        for (slot, (addr, period)) in self.procs.iter_mut().zip(entries) {
+            if addr != 0 {
+                let p = period.max(1);
+                *slot = (addr, p, p);
+            }
+        }
+    }
+
+    /// Enqueues a process callback address if not already queued and space remains.
+    pub fn push_pending_proc(&mut self, addr: u16) {
+        let len = usize::from(self.pending_proc_len);
+        if len >= self.pending_procs.len() || self.pending_procs[..len].contains(&addr) {
+            return;
+        }
+        self.pending_procs[len] = addr;
+        self.pending_proc_len += 1;
+    }
+
+    /// Pops the next queued process callback address in FIFO order.
+    pub fn pop_pending_proc(&mut self) -> Option<u16> {
+        let len = usize::from(self.pending_proc_len);
+        if len == 0 {
+            return None;
+        }
+        let next = self.pending_procs[0];
+        for i in 1..len {
+            self.pending_procs[i - 1] = self.pending_procs[i];
+        }
+        self.pending_procs[len - 1] = 0;
+        self.pending_proc_len -= 1;
+        Some(next)
+    }
+
+    /// Advances periodic `$5002` process countdowns by one 20 Hz tick and queues all due callbacks.
+    pub fn tick_procs(&mut self) {
+        let mut due = [0u16; 8];
+        let mut due_len = 0usize;
+        for slot in &mut self.procs {
+            if slot.0 != 0 && slot.2 > 0 {
+                slot.2 -= 1;
+                if slot.2 == 0 {
+                    slot.2 = slot.1.max(1);
+                    due[due_len] = slot.0;
+                    due_len += 1;
+                }
+            }
+        }
+        for &addr in &due[..due_len] {
+            self.push_pending_proc(addr);
+        }
     }
 
     /// Schedules a timer/process callback `addr` to fire after `ticks` frames (replacing any
@@ -347,5 +432,14 @@ impl Stateful for ExecState {
             slot.0.state(io);
             slot.1.state(io);
         }
+        for slot in &mut self.procs {
+            slot.0.state(io);
+            slot.1.state(io);
+            slot.2.state(io);
+        }
+        for slot in &mut self.pending_procs {
+            slot.state(io);
+        }
+        self.pending_proc_len.state(io);
     }
 }

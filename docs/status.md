@@ -65,9 +65,10 @@ Each guess is marked in the code with what it rests on.
   replacement was constructed strictly from public documentation and observed cartridge behavior
   rather than `forge-firmware` boundary comparisons against a base EXEC.
 - **EXEC game engine coverage:** cartridges that run their own VBlank ISR and game loop work
-  cleanly; cartridges that rely heavily on Mattel's built-in EXEC object-motion, collision, and
-  music-player framework (`$14F1`, `$1ABD`, `$1AAD`, `$1BBB–$1BBF`) boot and display screens, but
-  need deeper EXEC engine implementation to reach full gameplay and audio.
+  cleanly, and our built-in EXEC implements the `$5008` GRAM card-builder script, `$5002` 20 Hz
+  periodic process scheduler, `$035D` hand-controller callback dispatch, `$031D–$035C` 8-object MOB
+  rendering/animation/velocity sync, and core EXEC math/utility routines. Automatic EXEC MOB
+  collision callback dispatch and built-in EXEC music sequencer synthesis remain to be expanded.
 - **STIC cycle timing:** VBlank (`3,796` cycles) and active display (`11,138` cycles NTSC) are
   modeled at the VBlank/active-display boundary rather than exact per-scanline BUSRQ cycle
   stealing.

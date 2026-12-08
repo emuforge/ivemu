@@ -378,4 +378,127 @@ mod tests {
         c.bus.write(0x3800, 0xA5);
         assert_eq!(c.bus.gram[0], 0x5A);
     }
+
+    #[test]
+    fn exec_save_restore_17c1_preserves_r1_to_r4_on_single_pulr_r7() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x30; // MAIN = $5030
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x14;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'T');
+        words[0x0016] = 0;
+        // Skip title -> MAIN ($5030)
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+
+        // $5030 (MAIN): load R1=$11, R2=$22, R3=$33, R4=$44; JSR R5, $5050; store R1..R4 into
+        // $0200..$0203; JR R5.
+        let main_code: [u16; 21] = [
+            0x02B9, 0x0011, // MVII #$11, R1
+            0x02BA, 0x0022, // MVII #$22, R2
+            0x02BB, 0x0033, // MVII #$33, R3
+            0x02BC, 0x0044, // MVII #$44, R4
+            0x0004, 0x0150, 0x0050, // JSR R5, $5050
+            0x0241, 0x0200, // MVO R1, $0200
+            0x0242, 0x0201, // MVO R2, $0201
+            0x0243, 0x0202, // MVO R3, $0202
+            0x0244, 0x0203, // MVO R4, $0203
+            0x00AF, // JR R5
+            0x0034,
+        ];
+        words[0x0030..0x0030 + main_code.len()].copy_from_slice(&main_code);
+
+        // $5050 (subroutine using $17C1): PSHR R5; JSR R5, $17C1; clobber R1..R4; PULR R7!
+        let sub_code: [u16; 13] = [
+            0x0275, // PSHR R5
+            0x0004, 0x0114, 0x03C1, // JSR R5, $17C1
+            0x02B9, 0x0099, // MVII #$99, R1
+            0x02BA, 0x0088, // MVII #$88, R2
+            0x02BB, 0x0077, // MVII #$77, R3
+            0x02BC, 0x0066, // MVII #$66, R4
+            0x02B7, // PULR R7 (returns through $1FF4 restore epilogue!)
+        ];
+        words[0x0050..0x0050 + sub_code.len()].copy_from_slice(&sub_code);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[0], 0x0011);
+        assert_eq!(c.bus.system_ram[1], 0x0022);
+        assert_eq!(c.bus.system_ram[2], 0x0033);
+        assert_eq!(c.bus.system_ram[3], 0x0044);
+    }
+
+    #[test]
+    fn exec_gram_script_and_process_table_run_on_boot() {
+        let mut words = vec![0u16; 4096];
+        words[0x0002] = 0x60; // proc table = $5060
+        words[0x0003] = 0x50;
+        words[0x0004] = 0x30; // MAIN = $5030
+        words[0x0005] = 0x50;
+        words[0x0006] = 0x80; // bg_pic_base = $5080
+        words[0x0007] = 0x50;
+        words[0x0008] = 0x50; // gram_pic_base = $5050
+        words[0x0009] = 0x50;
+        words[0x000A] = 0x14; // title = $5014
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'G');
+        words[0x0016] = 0;
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+
+        // $5030 (MAIN): return immediately to EXEC_MAIN_LOOP.
+        words[0x0030] = 0x00AF;
+
+        // $5050 (gram_pic_base): N=3 cards:
+        //   GRAM[0] = GROM[0] (blank via cmd=0001, ext=0010)
+        //   GRAM[1] = bg+0 (cmd=0000)
+        //   GRAM[2] = XFLIP(GRAM[1]) (cmd=0203, ext=0040)
+        words[0x0050] = 0x0003;
+        words[0x0051] = 0x0001;
+        words[0x0052] = 0x0010;
+        words[0x0053] = 0x0000;
+        words[0x0054] = 0x0203;
+        words[0x0055] = 0x0040;
+
+        // $5060 (process_table): entry 0 -> $5070 every 1 tick (20 Hz), terminated by 0.
+        words[0x0060] = 0x70;
+        words[0x0061] = 0x50;
+        words[0x0062] = 0x0001;
+        words[0x0063] = 0x0000;
+
+        // $5070 (periodic process): increment $0200 and return via PSHR R5 / PULR R7.
+        words[0x0070] = 0x0275; // PSHR R5
+        words[0x0071] = 0x0280; // MVI $0200, R0
+        words[0x0072] = 0x0200;
+        words[0x0073] = 0x0008; // INCR R0
+        words[0x0074] = 0x0240; // MVO R0, $0200
+        words[0x0075] = 0x0200;
+        words[0x0076] = 0x02B7; // PULR R7
+
+        // $5080 (bg+0): 8-byte pattern `0x81, 0x03, ...`
+        words[0x0080] = 0x0080; // reversed = 0x01
+        words[0x0081] = 0x0003; // reversed = 0xC0
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        for _ in 0..10 {
+            c.run_frame(Input::default());
+        }
+        // GRAM[0] blank, GRAM[1] = bg+0, GRAM[2] = bit-reversed GRAM[1].
+        assert_eq!(c.bus.gram[0], 0x00);
+        assert_eq!(c.bus.gram[8], 0x80);
+        assert_eq!(c.bus.gram[9], 0x03);
+        assert_eq!(c.bus.gram[16], 0x01);
+        assert_eq!(c.bus.gram[17], 0xC0);
+        // Periodic process should have fired at 20 Hz (~3 times in 10 frames).
+        assert!(c.bus.system_ram[0] >= 2, "proc count = {}", c.bus.system_ram[0]);
+    }
 }

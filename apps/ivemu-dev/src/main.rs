@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         "calls" => cmd_calls(&args[1..]),
         "callinfo" => cmd_callinfo(&args[1..]),
         "diag" => cmd_diag(&args[1..]),
+        "shot" => cmd_shot(&args[1..]),
         #[cfg(feature = "firmware")]
         "identify-firmware" => cmd_identify_firmware(&args[1..]),
         _ => {
@@ -67,16 +68,24 @@ fn usage() {
 }
 
 fn script_input(frame: usize) -> Input {
-    // Press top action button / key 1 / Enter periodically to advance title screens and menus.
+    // Drive through Intellivision title screens, "Players?" / "Level?" / "Speed?" keypad prompts,
+    // and into active gameplay with directional inputs.
     let mut left = Controller::default();
-    if (20..26).contains(&frame) || (60..66).contains(&frame) {
+    if (15..21).contains(&frame) || (135..141).contains(&frame) {
         left.action_top = true;
-    } else if (35..41).contains(&frame) || (80..86).contains(&frame) {
+    } else if (35..41).contains(&frame) || (60..66).contains(&frame) || (110..116).contains(&frame)
+    {
+        left.keypad = 1 << 0; // Key 1 (1 player / level 1 / skill 1)
+    } else if (85..91).contains(&frame) {
         left.keypad = 1 << 11; // Enter
-    } else if (48..54).contains(&frame) {
-        left.keypad = 1 << 0; // Key 1
-    } else if (95..110).contains(&frame) {
+    } else if (160..195).contains(&frame) {
         left.disc = Disc::E;
+    } else if (200..235).contains(&frame) {
+        left.disc = Disc::W;
+    } else if (240..270).contains(&frame) {
+        left.disc = Disc::N;
+    } else if (275..295).contains(&frame) {
+        left.disc = Disc::S;
     }
     Input { left, right: Controller::default() }
 }
@@ -130,6 +139,8 @@ fn cmd_survey(args: &[String]) -> ExitCode {
     let mut multi_color = 0usize;
     let mut custom_isr = 0usize;
     let mut active_motion = 0usize;
+    let mut with_mobs = 0usize;
+    let mut end_multi_color = 0usize;
     let mut exec_hist: BTreeMap<u16, (usize, u64, String)> = BTreeMap::new();
 
     for path in &entries {
@@ -146,25 +157,39 @@ fn cmd_survey(args: &[String]) -> ExitCode {
         let mut frame_changes = 0usize;
         let mut saw_display = false;
         let mut max_colors = 0usize;
+        let mut saw_mobs = false;
 
         for f in 0..frames {
             console.run_frame(script_input(f));
             if console.bus.stic.display_enabled {
                 saw_display = true;
             }
-            if f == 15 || f == 45 || f == 90 || f == frames - 1 {
+            if f == 15 || f == 45 || f == 100 || f == 180 || f == frames - 1 {
                 let c = distinct_colors(console.framebuffer());
                 if c > max_colors {
                     max_colors = c;
                 }
             }
-            if f >= 70 && f % 10 == 0 {
+            if f >= 140 && f % 10 == 0 {
                 let h = fnv1a(console.framebuffer());
                 if prev_hash != 0 && h != prev_hash {
                     frame_changes += 1;
                 }
                 prev_hash = h;
+                if (0..8).any(|m| {
+                    let xr = console.bus.stic.regs[m];
+                    (xr & 0xFF) != 0 && (xr & 0x0200) != 0
+                }) {
+                    saw_mobs = true;
+                }
             }
+        }
+        let end_colors = distinct_colors(console.framebuffer());
+        if saw_mobs {
+            with_mobs += 1;
+        }
+        if end_colors >= 2 {
+            end_multi_color += 1;
         }
 
         if saw_display {
@@ -195,6 +220,8 @@ fn cmd_survey(args: &[String]) -> ExitCode {
     println!("  multi_color:   {multi_color}/{loaded}");
     println!("  custom_isr:    {custom_isr}/{loaded}");
     println!("  active_motion: {active_motion}/{loaded}");
+    println!("  with_mobs:     {with_mobs}/{loaded}");
+    println!("  end_picture:   {end_multi_color}/{loaded}");
     println!("\nTop unhandled EXEC entry points (by games affected):");
     let mut ranked: Vec<(u16, usize, u64, String)> =
         exec_hist.into_iter().map(|(a, (g, c, ex))| (a, g, c, ex)).collect();
@@ -451,17 +478,8 @@ fn cmd_diag(args: &[String]) -> ExitCode {
     type GromCtx = Vec<(usize, u16, u16)>;
     let mut grom_hi_seen: BTreeMap<(usize, u16), GromCtx> = BTreeMap::new();
     for f in 0..frames {
-        // Press action_top/Enter early to get into gameplay, then fly forward (N).
-        let mut left = Controller::default();
-        if (20..26).contains(&f) || (70..76).contains(&f) {
-            left.action_top = true;
-        } else if (45..51).contains(&f) || (95..101).contains(&f) {
-            left.keypad = 1 << 11;
-        } else if f > 120 {
-            left.disc = Disc::N;
-        }
         let frame_start_cyc = console.bus.total_cycles;
-        console.run_frame_stepped(Input { left, right: Controller::default() }, &mut |cpu, bus| {
+        console.run_frame_stepped(script_input(f), &mut |cpu, bus| {
             // Check if next instruction is MVO@ (0x248..0x27F) writing to GRAM ($3800..$3FFF)
             // or STIC ($0000..$003F).
             let pc = cpu.pc();
@@ -593,7 +611,7 @@ fn cmd_diag(args: &[String]) -> ExitCode {
         for _ in 0..25 {
             console.run_frame(Input { left: ctrl, right: Controller::default() });
         }
-        let deltas: Vec<String> = (0..3)
+        let deltas: Vec<String> = (0..8)
             .filter_map(|m| {
                 let dx = (console.bus.stic.regs[m] & 0xFF) as i32 - base_xy[m].0;
                 let dy = (console.bus.stic.regs[8 + m] & 0x7F) as i32 - base_xy[m].1;
@@ -603,11 +621,26 @@ fn cmd_diag(args: &[String]) -> ExitCode {
         println!("  Hold {name}: {:?}", deltas);
     }
     console.load_state(&snap).unwrap();
+    println!("EXEC MOBs ($031D..$035C) + $035D={:04X}:", console.bus.system_ram[0x015D]);
+    for m in 0..8 {
+        let b = 0x011D + m * 8;
+        println!(
+            "  OBJ{m}: {:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X}",
+            console.bus.system_ram[b],
+            console.bus.system_ram[b + 1],
+            console.bus.system_ram[b + 2],
+            console.bus.system_ram[b + 3],
+            console.bus.system_ram[b + 4],
+            console.bus.system_ram[b + 5],
+            console.bus.system_ram[b + 6],
+            console.bus.system_ram[b + 7],
+        );
+    }
     // Print non-zero GRAM card counts and inspect GRAM cards 32..34 and 8..15.
     let nonzero_gram =
         (0..64).filter(|&c| console.bus.gram[c * 8..(c + 1) * 8].iter().any(|&b| b != 0)).count();
     println!("GRAM non-zero cards: {nonzero_gram}/64");
-    for card in [19usize, 20, 21, 32, 33, 34, 35, 36] {
+    for card in [10usize, 11, 19, 20, 21, 32, 33, 34, 35, 36] {
         let rows: Vec<String> =
             (0..8).map(|r| format!("{:02X}", console.bus.gram[card * 8 + r])).collect();
         println!("  GRAM[{card:02}]: {}", rows.join(" "));
@@ -626,6 +659,30 @@ fn cmd_diag(args: &[String]) -> ExitCode {
         }
     }
     println!("FB row0 non-black px per col: {:?}", col_px);
+    ExitCode::SUCCESS
+}
+
+fn cmd_shot(args: &[String]) -> ExitCode {
+    if args.len() < 3 {
+        eprintln!("usage: ivemu-dev shot <rom> <frames> <out.ppm>");
+        return ExitCode::FAILURE;
+    }
+    let frames: usize = args[1].parse().unwrap_or(240);
+    let Ok(bytes) = fs::read(&args[0]) else { return ExitCode::FAILURE };
+    let Ok(mut console) = Console::load(&bytes, &Settings::standard()) else {
+        return ExitCode::FAILURE;
+    };
+    for f in 0..frames {
+        console.run_frame(script_input(f));
+    }
+    let rgb = console.picture_rgb();
+    let mut out = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    out.extend_from_slice(&rgb);
+    if let Err(e) = fs::write(&args[2], &out) {
+        eprintln!("write failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("wrote {} ({WIDTH}x{HEIGHT} at frame {frames})", args[2]);
     ExitCode::SUCCESS
 }
 
