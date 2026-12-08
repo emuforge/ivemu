@@ -913,6 +913,7 @@ impl Bus {
             }
             self.init_game_exec_tables();
             self.stic.write(0x20, 0, true);
+            cpu.r[6] = 0x02F1;
             self.write(cpu.r[6], exec::EXEC_MAIN_LOOP);
             cpu.r[6] = cpu.r[6].wrapping_add(1);
             cpu.r[5] = exec::EXEC_MAIN_LOOP;
@@ -929,8 +930,8 @@ impl Bus {
     /// hook already rendered a custom title screen into BACKTAB, preserve it.
     fn enter_title_screen(&mut self, cpu: &mut Cp1610) {
         let came_from_hook = self.exec_state.phase == ExecPhase::PostTitleHook;
-        let hook_drew_backtab =
-            came_from_hook && self.system_ram[..240].iter().any(|&w| (w & 0x3FFF) != 0);
+        let hook_drew_backtab = came_from_hook
+            && self.system_ram[..240].iter().any(|&w| (w & 0x0800) == 0 && ((w >> 3) & 0xFF) != 0);
 
         self.exec_state.phase = ExecPhase::TitleScreen;
         self.exec_state.title_frames = 0;
