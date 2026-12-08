@@ -485,8 +485,8 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(160)
             }
-            // $1ED5: Cheer sound effect for R0 ticks.
-            0x1ED5 => {
+            // $1EBD / $1ED5: EXEC buzzer / cheer sound effect stubs (`JR R5`).
+            0x1EBD | 0x1ED5 => {
                 exec::return_r5(cpu);
                 Some(32)
             }
@@ -685,8 +685,10 @@ impl Bus {
 
         let left = self.input.left.to_port_byte();
         let right = self.input.right.to_port_byte();
-        let any_press = (left != 0xFF && left != self.exec_state.prev_left)
-            || (right != 0xFF && right != self.exec_state.prev_right);
+        let prev_left = self.exec_state.prev_left;
+        let prev_right = self.exec_state.prev_right;
+        let any_press =
+            (left != 0xFF && left != prev_left) || (right != 0xFF && right != prev_right);
         self.exec_state.prev_left = left;
         self.exec_state.prev_right = right;
 
@@ -732,21 +734,84 @@ impl Bus {
                 // Keep EXEC RNG seed ($035E) and scratchpad tick updated.
                 let rng = self.exec_state.next_rng();
                 self.system_ram[0x015E] = rng;
-                // If the CPU was idling in EXEC_MAIN_LOOP, dispatch any expired EXEC timer
-                // callback cleanly via the ISR return frame.
+                // If the CPU was idling in EXEC_MAIN_LOOP, dispatch a $035D hand-controller
+                // callback or an expired EXEC timer callback cleanly via the ISR return frame.
                 let sp = cpu.r[6];
                 let saved_pc = self.read(sp.wrapping_sub(8));
-                if (exec::EXEC_MAIN_LOOP..=exec::EXEC_MAIN_LOOP + 2).contains(&saved_pc)
-                    && let Some(cb) = self.exec_state.tick_timers()
-                {
-                    self.write(sp.wrapping_sub(8), exec::EXEC_MAIN_LOOP);
-                    for offset in 1..=7u16 {
-                        let v = self.read(sp.wrapping_sub(offset));
-                        self.write(sp.wrapping_sub(offset).wrapping_add(1), v);
+                if (exec::EXEC_MAIN_LOOP..=exec::EXEC_MAIN_LOOP + 2).contains(&saved_pc) {
+                    let mut dispatched: Option<(u16, u16, u16)> = None;
+                    let table = self.system_ram[0x015D];
+                    if table >= 0x4800 && self.cartridge.is_mapped(table) {
+                        // Dispatch on newly pressed keypad key (slot +2), action button (slot +4),
+                        // or disc direction (slot +0), or on release after title-screen entry.
+                        let left_edge = left != 0xFF && left != prev_left;
+                        let right_edge = right != 0xFF && right != prev_right;
+                        let release_edge = (left == 0xFF && prev_left != 0xFF)
+                            || (right == 0xFF && prev_right != 0xFF);
+                        if left_edge || right_edge {
+                            let (ctrl, player) = if left_edge {
+                                (self.input.left, 0u16)
+                            } else {
+                                (self.input.right, 1u16)
+                            };
+                            if let Some(key) = Self::decode_controller_key(ctrl.keypad) {
+                                let cb =
+                                    exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                    dispatched = Some((cb, key, player));
+                                }
+                            } else if ctrl.action_top || ctrl.action_left || ctrl.action_right {
+                                let btn = if ctrl.action_top {
+                                    1
+                                } else if ctrl.action_left {
+                                    2
+                                } else {
+                                    3
+                                };
+                                let cb =
+                                    exec::read_bidecle(|a| self.read(a), table.wrapping_add(4));
+                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                    dispatched = Some((cb, btn, player));
+                                } else {
+                                    // Many menu-only tables (e.g. Frogger) register only slot +2
+                                    // and expect an initial trigger to display their prompt.
+                                    let cb2 =
+                                        exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                                    if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                                        dispatched = Some((cb2, 11, player));
+                                    }
+                                }
+                            } else if ctrl.disc != crate::input::Disc::Neutral {
+                                let cb = exec::read_bidecle(|a| self.read(a), table);
+                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                    dispatched = Some((cb, u16::from(ctrl.disc.mask()), player));
+                                }
+                            }
+                        } else if release_edge && self.system_ram[..240].iter().all(|&w| w == 0) {
+                            // First release after leaving title screen onto an empty menu screen:
+                            // trigger the menu keypad callback (slot +2) so prompts appear immediately.
+                            let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                            if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                                dispatched = Some((cb2, 11, 0));
+                            }
+                        }
                     }
-                    self.write(sp.wrapping_sub(7), cb);
-                    self.write(sp, exec::EXEC_MAIN_LOOP);
-                    cpu.r[6] = sp.wrapping_add(1);
+                    if dispatched.is_none()
+                        && let Some(cb) = self.exec_state.tick_timers()
+                    {
+                        dispatched = Some((cb, 0, 0));
+                    }
+                    if let Some((cb, arg_r0, arg_r2)) = dispatched {
+                        // Rewrite the ISR return frame in place (no stack growth):
+                        // [sp-8]=PC, [sp-7]=R0, [sp-6]=SW, [sp-5]=R1, [sp-4]=R2, ..., [sp-1]=R5.
+                        // Callbacks return via `JR R5` or `PSHR R5; ...; PULR R7`, both landing
+                        // back in EXEC_MAIN_LOOP.
+                        self.write(sp.wrapping_sub(8), cb);
+                        self.write(sp.wrapping_sub(7), arg_r0);
+                        self.write(sp.wrapping_sub(5), arg_r0);
+                        self.write(sp.wrapping_sub(4), arg_r2);
+                        self.write(sp.wrapping_sub(1), exec::EXEC_MAIN_LOOP);
+                    }
                 }
             }
             ExecPhase::Boot | ExecPhase::PostTitleHook => {}
@@ -823,6 +888,25 @@ impl Bus {
         if zero_pad {
             cpu.r[4] = start.wrapping_add(digits as u16);
         }
+    }
+
+    /// Decodes a single keypad key (`1..=9`, `0`, `10` = Clear, `11` = Enter) from a keypad bitmask.
+    fn decode_controller_key(kp: u16) -> Option<u16> {
+        for d in 0..9u16 {
+            if (kp & (1 << d)) != 0 {
+                return Some(d + 1);
+            }
+        }
+        if (kp & (1 << 10)) != 0 {
+            return Some(0);
+        }
+        if (kp & (1 << 9)) != 0 {
+            return Some(10); // Clear
+        }
+        if (kp & (1 << 11)) != 0 {
+            return Some(11); // Enter
+        }
+        None
     }
 
     /// Decodes a single keypad digit (`0..=9`) currently pressed on either hand controller.
