@@ -400,7 +400,8 @@ impl Stic {
             let card0 = if yres { base_card & !1 } else { base_card };
 
             // MOB coordinate (8, 8) maps to top-left of active playfield (0, 0), shifted by
-            // Delay X/Y.
+            // Delay X/Y ($0030/$0031) along with BACKTAB (as verified on River Raid's stacked
+            // MOB + BACKTAB ship and bridge pylons).
             let mob_x0 = raw_x - 8 + delay_x as i32;
             let mob_y0 = (raw_y - 8) * 2 + delay_y as i32;
 

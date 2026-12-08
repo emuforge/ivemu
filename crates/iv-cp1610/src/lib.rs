@@ -473,11 +473,12 @@ impl Cp1610 {
                 r
             }
             6 => {
-                // RRC Rd, 1|2
+                // RRC Rd, 1|2: bit 0 -> C, bit 1 -> O (and for 2-bit rotate: old O -> bit 15,
+                // old C -> bit 14, matching `SARC R1, 2; RRC R0, 2` 32-bit right shift).
                 let r = if two {
-                    self.flag_c = (val & 0x0002) != 0;
-                    self.flag_o = (val & 0x0001) != 0;
-                    (val >> 2) | (u16::from(old_c) << 15) | (u16::from(old_o) << 14)
+                    self.flag_c = (val & 0x0001) != 0;
+                    self.flag_o = (val & 0x0002) != 0;
+                    (val >> 2) | (u16::from(old_o) << 15) | (u16::from(old_c) << 14)
                 } else {
                     self.flag_c = (val & 0x0001) != 0;
                     (val >> 1) | (u16::from(old_c) << 15)
@@ -486,10 +487,10 @@ impl Cp1610 {
                 r
             }
             7 => {
-                // SARC Rd, 1|2
+                // SARC Rd, 1|2: bit 0 -> C, bit 1 -> O.
                 let r = if two {
-                    self.flag_c = (val & 0x0002) != 0;
-                    self.flag_o = (val & 0x0001) != 0;
+                    self.flag_c = (val & 0x0001) != 0;
+                    self.flag_o = (val & 0x0002) != 0;
                     ((val as i16) >> 2) as u16
                 } else {
                     self.flag_c = (val & 0x0001) != 0;
@@ -890,11 +891,12 @@ mod tests {
         cpu.step(&mut bus);
         assert_eq!(cpu.r[3], 0x0006);
 
-        // 32-bit right shift by 2: R2:R3 = 0x0002_0000 -> SARC R2,2 then RRC R3,2 => R3 = 0x8000
+        // 32-bit right shift by 2: R2:R3 = 0x0002_0000 -> SARC R2,2 (bit 0 -> C=0, bit 1 -> O=1)
+        // then RRC R3,2 (old O -> bit 15, old C -> bit 14) => R3 = 0x8000
         cpu.r[2] = 0x0002;
         cpu.r[3] = 0x0000;
         cpu.step(&mut bus);
-        assert!(cpu.flag_c && !cpu.flag_o);
+        assert!(!cpu.flag_c && cpu.flag_o);
         cpu.step(&mut bus);
         assert_eq!(cpu.r[3], 0x8000);
         assert!(!cpu.flag_s, "RRC sets S from bit 7, which is 0 for 0x8000");

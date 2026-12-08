@@ -295,25 +295,31 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(48)
             }
-            // $1730 / $1731: Block copy R0 words from [R4++] to [R1++]. Proven by Atlantis,
-            // B-17 Bomber, Beauty & the Beast, Demon Attack, Deep Pockets, AD&D Treasure of Tarmin,
-            // Sea Battle, and Tropical Trouble. Leaves R4 and R1 advanced by count, R0 = 0.
+            // $1730 / $1731: Block copy R0 words from [R4++] to [R1++] using R5 as the destination
+            // auto-increment pointer (preserving return PC on stack). Leaves R4 = src + count,
+            // R5 = dst + count (used e.g. by River Raid `MOVR R5, R4; JSR R5, $1738`), R1 = last
+            // copied word, R0 = 0.
             0x1730 | 0x1731 => {
+                let ret_pc = cpu.r[5];
                 let count = cpu.r[0];
                 let mut dst = cpu.r[1];
                 let mut src = cpu.r[4];
+                let mut last_w = cpu.r[1];
                 for _ in 0..count {
                     let w = self.read(src);
                     self.write(dst, w);
+                    last_w = w;
                     src = src.wrapping_add(1);
                     dst = dst.wrapping_add(1);
                 }
                 cpu.r[0] = 0;
-                cpu.r[1] = dst;
+                cpu.r[1] = last_w;
                 cpu.r[4] = src;
+                cpu.r[5] = dst;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
-                exec::return_r5(cpu);
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
                 Some(20 + u32::from(count) * 18)
             }
             // $1738 / $1739: Zero R0 words starting at R4 (count in R0, dst in R4). Proven by

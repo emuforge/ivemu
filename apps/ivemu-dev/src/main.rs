@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(&args[1..]),
         "calls" => cmd_calls(&args[1..]),
         "callinfo" => cmd_callinfo(&args[1..]),
+        "diag" => cmd_diag(&args[1..]),
         #[cfg(feature = "firmware")]
         "identify-firmware" => cmd_identify_firmware(&args[1..]),
         _ => {
@@ -433,6 +434,166 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     }
     println!("verify ok ({frames} frames)");
+    ExitCode::SUCCESS
+}
+
+fn cmd_diag(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else { return ExitCode::FAILURE };
+    let frames: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(240);
+    let Ok(bytes) = fs::read(path) else { return ExitCode::FAILURE };
+    let Ok(mut console) = Console::load(&bytes, &Settings::standard()) else {
+        return ExitCode::FAILURE;
+    };
+    let mut gram_active_attempts = 0u32;
+    let mut gram_vblank_writes = 0u32;
+    let mut stic_active_attempts = 0u32;
+    let mut max_gram_off = 0u64;
+    for f in 0..frames {
+        // Press action_top/Enter early to get into gameplay, then idle.
+        let mut left = Controller::default();
+        if (20..26).contains(&f) || (70..76).contains(&f) {
+            left.action_top = true;
+        } else if (45..51).contains(&f) || (95..101).contains(&f) {
+            left.keypad = 1 << 11;
+        }
+        let frame_start_cyc = console.bus.total_cycles;
+        console.run_frame_stepped(Input { left, right: Controller::default() }, &mut |cpu, bus| {
+            // Check if next instruction is MVO@ (0x248..0x27F) writing to GRAM ($3800..$3FFF)
+            // or STIC ($0000..$003F).
+            let pc = cpu.pc();
+            if pc >= 0x4800
+                && let Some(op) = bus.cartridge.read(pc)
+            {
+                let op = op & 0x03FF;
+                let dst = if (0x0248..=0x027F).contains(&op) {
+                    let areg = usize::from((op >> 3) & 7);
+                    Some(cpu.r[areg])
+                } else if (0x0240..=0x0247).contains(&op) {
+                    bus.cartridge.read(pc.wrapping_add(1))
+                } else {
+                    None
+                };
+                if let Some(a) = dst {
+                    let off = bus.total_cycles.saturating_sub(frame_start_cyc);
+                    if (0x3800..=0x3FFF).contains(&a) {
+                        if off > max_gram_off {
+                            max_gram_off = off;
+                        }
+                        if bus.in_vblank || !bus.stic.is_display_active() {
+                            gram_vblank_writes += 1;
+                        } else {
+                            gram_active_attempts += 1;
+                        }
+                    } else if a <= 0x003F && !bus.in_vblank && bus.stic.is_display_active() {
+                        stic_active_attempts += 1;
+                    }
+                }
+            }
+        });
+    }
+    println!(
+        "DIAG writes: gram_ok={gram_vblank_writes} gram_dropped={gram_active_attempts} max_gram_cyc={max_gram_off} stic_dropped={stic_active_attempts}"
+    );
+    let stic = &console.bus.stic;
+    println!(
+        "STIC fg_bg={} border={} cs={:?} delay=({},{}) ext={}",
+        stic.fg_bg_mode,
+        stic.regs[0x2C],
+        &stic.regs[0x28..0x2C],
+        stic.regs[0x30],
+        stic.regs[0x31],
+        stic.regs[0x32]
+    );
+    for m in 0..8 {
+        println!(
+            "  MOB{m}: X={:04X}(x={} vis={} int={} xs={}) Y={:04X}(y={} yr={} y2={} y4={} xf={} yf={}) A={:04X}(card={} gram={} col={} prio={})",
+            stic.regs[m],
+            stic.regs[m] & 0xFF,
+            (stic.regs[m] >> 9) & 1,
+            (stic.regs[m] >> 8) & 1,
+            (stic.regs[m] >> 10) & 1,
+            stic.regs[8 + m],
+            stic.regs[8 + m] & 0x7F,
+            (stic.regs[8 + m] >> 7) & 1,
+            (stic.regs[8 + m] >> 8) & 1,
+            (stic.regs[8 + m] >> 9) & 1,
+            (stic.regs[8 + m] >> 10) & 1,
+            (stic.regs[8 + m] >> 11) & 1,
+            stic.regs[16 + m],
+            (stic.regs[16 + m] >> 3) & 0xFF,
+            (stic.regs[16 + m] >> 11) & 1,
+            (stic.regs[16 + m] & 7) | ((stic.regs[16 + m] >> 9) & 8),
+            (stic.regs[16 + m] >> 13) & 1,
+        );
+    }
+    println!("BACKTAB rows 0..3 and 8..11:");
+    for r in [0usize, 1, 2, 3, 8, 9, 10, 11] {
+        print!("  r{r:02}:");
+        for c in 0..20 {
+            print!(" {:04X}", console.bus.system_ram[r * 20 + c]);
+        }
+        println!();
+    }
+    // Test raw single-bit masks and all 16 Disc directions from a saved snapshot.
+    let snap = console.save_state();
+    // Advance 30 idle frames first so any startup animation settles.
+    for _ in 0..30 {
+        console.run_frame(Input::default());
+    }
+    let snap2 = console.save_state();
+    let base_xy: Vec<(i32, i32)> = (0..8)
+        .map(|m| {
+            ((console.bus.stic.regs[m] & 0xFF) as i32, (console.bus.stic.regs[8 + m] & 0x7F) as i32)
+        })
+        .collect();
+    for (name, disc) in [
+        ("N(04)", Disc::N),
+        ("S(01)", Disc::S),
+        ("E(02)", Disc::E),
+        ("W(08)", Disc::W),
+        ("NE(16)", Disc::Ne),
+        ("NW(1C)", Disc::Nw),
+        ("SE(13)", Disc::Se),
+        ("SW(19)", Disc::Sw),
+    ] {
+        console.load_state(&snap2).unwrap();
+        let ctrl = Controller { disc, ..Controller::default() };
+        for _ in 0..25 {
+            console.run_frame(Input { left: ctrl, right: Controller::default() });
+        }
+        let deltas: Vec<String> = (0..3)
+            .filter_map(|m| {
+                let dx = (console.bus.stic.regs[m] & 0xFF) as i32 - base_xy[m].0;
+                let dy = (console.bus.stic.regs[8 + m] & 0x7F) as i32 - base_xy[m].1;
+                if dx != 0 || dy != 0 { Some(format!("M{m}:({dx:+},{dy:+})")) } else { None }
+            })
+            .collect();
+        println!("  Hold {name}: {:?}", deltas);
+    }
+    console.load_state(&snap).unwrap();
+    // Print non-zero GRAM card counts and inspect GRAM cards 32..34 and 8..15.
+    let nonzero_gram =
+        (0..64).filter(|&c| console.bus.gram[c * 8..(c + 1) * 8].iter().any(|&b| b != 0)).count();
+    println!("GRAM non-zero cards: {nonzero_gram}/64");
+    for card in [19usize, 20, 21, 32, 33, 34, 35, 36] {
+        let rows: Vec<String> =
+            (0..8).map(|r| format!("{:02X}", console.bus.gram[card * 8 + r])).collect();
+        println!("  GRAM[{card:02}]: {}", rows.join(" "));
+    }
+    // Check framebuffer row 0 (y=16..32) non-black pixel counts per 16px column (cols 0..20).
+    let fb = console.framebuffer();
+    let mut col_px = [0usize; 20];
+    for (c, count) in col_px.iter_mut().enumerate() {
+        for y in 16..32 {
+            for x in (16 + c * 16)..(16 + (c + 1) * 16) {
+                let p = (y * WIDTH + x) * 4;
+                if fb[p] != 0 || fb[p + 1] != 0 || fb[p + 2] != 0 {
+                    *count += 1;
+                }
+            }
+        }
+    }
+    println!("FB row0 non-black px per col: {:?}", col_px);
     ExitCode::SUCCESS
 }
 
