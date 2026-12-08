@@ -826,9 +826,10 @@ impl Bus {
         // $02F0 holds the active cartridge header address ($5000); CP1610 stack starts at $02F1.
         self.system_ram[0x00F0] = 0x5000;
         cpu.r[6] = 0x02F1;
-        // Install default EXEC VBlank ISR at $0100/$0101.
+        // Install default EXEC VBlank ISR at $0100/$0101 and standard 20 Hz divider (3) at $0102.
         self.scratch_ram[0] = (exec::DEFAULT_ISR_TRAP & 0xFF) as u8;
         self.scratch_ram[1] = (exec::DEFAULT_ISR_TRAP >> 8) as u8;
+        self.scratch_ram[2] = 3;
 
         // Check early direct-boot hooks at $4800 and $7000 if mapped by the cartridge (e.g.
         // Atarisoft titles and ECS-style direct-boot cartridges start with `DIS` at $7000).
@@ -1166,6 +1167,9 @@ impl Bus {
     /// Loads the cartridge's `$5002` periodic process table and initial `$5006`/`$5008` GRAM
     /// background cards when entering `RunningGame`.
     fn init_game_exec_tables(&mut self) {
+        if self.scratch_ram[2] == 0 {
+            self.scratch_ram[2] = 3;
+        }
         let hdr = self.exec_state.header;
 
         // Parse up to 8 4-word entries from the `$5002` process table:
