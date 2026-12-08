@@ -1,0 +1,19 @@
+[package]
+name = "ivemu-core"
+description = "The Intellivision as a library: a core that any front end can be built on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-state = { workspace = true }
+forge-ym2149 = { workspace = true }
+iv-cp1610 = { path = "../iv-cp1610" }
+zip = { version = "9", default-features = false, features = ["deflate"] }
