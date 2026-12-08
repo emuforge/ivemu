@@ -157,6 +157,15 @@ impl Stic {
         self.latched_fg_bg_mode = self.fg_bg_mode;
     }
 
+    /// Returns `true` if active display was enabled on the last VBlank latch. When `false`
+    /// (screen blanked during initialization), the STIC does not fetch video memory and the CPU
+    /// has unrestricted access to STIC registers, GRAM, and GROM.
+    #[inline]
+    #[must_use]
+    pub fn is_display_active(&self) -> bool {
+        self.latched_display_enabled
+    }
+
     /// Reads a STIC register (`addr & 0x3F`).
     ///
     /// Reading `$0021` selects Color Stack mode. Reading outside VBlank returns open-bus (`0xFFFF`)

@@ -26,13 +26,14 @@ pub const ISR_RETURN: u16 = 0x1014;
 /// Default EXEC VBlank ISR handler installed into `$0100`–`$0101` at boot.
 pub const DEFAULT_ISR_TRAP: u16 = 0x1026;
 /// Return point after a `$500C` bit-7 post-title-string hook returns via `JR R5`.
-pub const POST_TITLE_HOOK_RETURN: u16 = 0x1030;
+/// Hooks that skip the EXEC title screen (e.g. `ADDI #3, R5; JR R5`) land in `$1FE1..=$1FE6`.
+pub const POST_TITLE_HOOK_RETURN: u16 = 0x1FE0;
 /// Idle loop while waiting on our built-in title screen.
-pub const TITLE_IDLE_LOOP: u16 = 0x1034;
+pub const TITLE_IDLE_LOOP: u16 = 0x1FE8;
 /// EXEC main scheduler loop entered after calling the game's `$5004` init routine.
-pub const EXEC_MAIN_LOOP: u16 = 0x1038;
+pub const EXEC_MAIN_LOOP: u16 = 0x1FEC;
 /// Return trampoline after an EXEC-invoked game callback (`JR R5`).
-pub const CALLBACK_RETURN: u16 = 0x103C;
+pub const CALLBACK_RETURN: u16 = 0x1FF0;
 
 /// Builds the 4096-word native CP1610 ROM image for our built-in EXEC (`$1000`–`$1FFF`).
 #[must_use]
@@ -87,21 +88,21 @@ pub fn build_exec_rom() -> Box<[u16; 4096]> {
     // $1026: Default EXEC ISR stub (trapped in Rust, returns via JR R5 -> $1014).
     rom[0x0026] = 0x00AF; // JR R5
 
-    // $1030: Return target for $500C bit-7 post-title hook (trapped in Rust).
-    rom[0x0030] = 0x0034; // NOP
+    // $1FE0: Return target for $500C bit-7 post-title hook (trapped in Rust).
+    rom[0x0FE0] = 0x0034; // NOP
 
-    // $1034..$1036: Title screen idle loop (`EIS; B $1034`).
-    rom[0x0034] = 0x0002; // EIS
-    rom[0x0035] = 0x0220; // B backward
-    rom[0x0036] = 0x0002; // PC($1037) - 2 - 1 = $1034
+    // $1FE8..$1FEA: Title screen idle loop (`EIS; B $1FE8`).
+    rom[0x0FE8] = 0x0002; // EIS
+    rom[0x0FE9] = 0x0220; // B backward
+    rom[0x0FEA] = 0x0002; // PC($1FEB) - 2 - 1 = $1FE8
 
-    // $1038..$103A: EXEC game-engine main loop (`EIS; B $1038`).
-    rom[0x0038] = 0x0002; // EIS
-    rom[0x0039] = 0x0220; // B backward
-    rom[0x003A] = 0x0002; // -> $1038
+    // $1FEC..$1FEE: EXEC game-engine main loop (`EIS; B $1FEC`).
+    rom[0x0FEC] = 0x0002; // EIS
+    rom[0x0FED] = 0x0220; // B backward
+    rom[0x0FEE] = 0x0002; // -> $1FEC
 
-    // $103C: Return point for EXEC-invoked callbacks.
-    rom[0x003C] = 0x0034;
+    // $1FF0: Return point for EXEC-invoked callbacks.
+    rom[0x0FF0] = 0x0034;
 
     rom
 }
@@ -168,6 +169,8 @@ pub struct ExecState {
     pub active_display: bool,
     /// Pending game callback address to invoke on the next cycle.
     pub pending_callback: Option<u16>,
+    /// Scheduled EXEC timer/process callbacks: `(target_addr, remaining_ticks)`.
+    pub timers: [(u16, u16); 8],
     /// Unhandled EXEC entry points observed during execution (diagnostic only, not saved).
     pub unhandled_calls: Vec<(u16, u32)>,
 }
@@ -185,7 +188,36 @@ impl ExecState {
         self.sub_tick = 0;
         self.active_display = true;
         self.pending_callback = None;
+        self.timers = [(0, 0); 8];
         self.unhandled_calls.clear();
+    }
+
+    /// Schedules a timer/process callback `addr` to fire after `ticks` frames (replacing any
+    /// existing slot for `addr` or filling the first empty slot).
+    pub fn schedule_timer(&mut self, addr: u16, ticks: u16) {
+        let delay = ticks.max(1);
+        for slot in &mut self.timers {
+            if slot.0 == addr || slot.0 == 0 {
+                *slot = (addr, delay);
+                return;
+            }
+        }
+        self.timers[0] = (addr, delay);
+    }
+
+    /// Advances all active timers by one frame and returns the first expired callback address.
+    pub fn tick_timers(&mut self) -> Option<u16> {
+        let mut fired = None;
+        for slot in &mut self.timers {
+            if slot.0 != 0 && slot.1 > 0 {
+                slot.1 -= 1;
+                if slot.1 == 0 && fired.is_none() {
+                    fired = Some(slot.0);
+                    slot.0 = 0;
+                }
+            }
+        }
+        fired
     }
 
     /// Records a hit on an EXEC address that does not yet have a dedicated handler.
@@ -217,25 +249,30 @@ pub fn read_bidecle(mut read: impl FnMut(u16) -> u16, addr: u16) -> u16 {
     lo | (hi << 8)
 }
 
-/// Parses the standard `$5000`–`$5012` cartridge header.
-pub fn parse_header(mut read: impl FnMut(u16) -> u16) -> CartHeader {
+/// Parses a cartridge header starting at `base` (normally `$5000`, or the address stored at `$02F0`).
+pub fn parse_header_at(mut read: impl FnMut(u16) -> u16, base: u16) -> CartHeader {
     CartHeader {
-        mob_pic_base: read_bidecle(&mut read, 0x5000),
-        process_table: read_bidecle(&mut read, 0x5002),
-        program_start: read_bidecle(&mut read, 0x5004),
-        bg_pic_base: read_bidecle(&mut read, 0x5006),
-        gram_pic_base: read_bidecle(&mut read, 0x5008),
-        title_ptr: read_bidecle(&mut read, 0x500A),
-        flags: read(0x500C) & 0x03FF,
-        border_ctrl: read(0x500D) & 0x03FF,
-        display_mode: read(0x500E) & 0x03FF,
+        mob_pic_base: read_bidecle(&mut read, base),
+        process_table: read_bidecle(&mut read, base.wrapping_add(0x02)),
+        program_start: read_bidecle(&mut read, base.wrapping_add(0x04)),
+        bg_pic_base: read_bidecle(&mut read, base.wrapping_add(0x06)),
+        gram_pic_base: read_bidecle(&mut read, base.wrapping_add(0x08)),
+        title_ptr: read_bidecle(&mut read, base.wrapping_add(0x0A)),
+        flags: read(base.wrapping_add(0x0C)) & 0x03FF,
+        border_ctrl: read(base.wrapping_add(0x0D)) & 0x03FF,
+        display_mode: read(base.wrapping_add(0x0E)) & 0x03FF,
         color_stack: [
-            (read(0x500F) & 0x0F) as u8,
-            (read(0x5010) & 0x0F) as u8,
-            (read(0x5011) & 0x0F) as u8,
-            (read(0x5012) & 0x0F) as u8,
+            (read(base.wrapping_add(0x0F)) & 0x0F) as u8,
+            (read(base.wrapping_add(0x10)) & 0x0F) as u8,
+            (read(base.wrapping_add(0x11)) & 0x0F) as u8,
+            (read(base.wrapping_add(0x12)) & 0x0F) as u8,
         ],
     }
+}
+
+/// Parses the standard `$5000`–`$5012` cartridge header.
+pub fn parse_header(read: impl FnMut(u16) -> u16) -> CartHeader {
+    parse_header_at(read, 0x5000)
 }
 
 /// Reads the cartridge's year and ASCII title string starting at `title_ptr`, returning
@@ -305,6 +342,10 @@ impl Stateful for ExecState {
         cb_addr.state(io);
         if io.loading() {
             self.pending_callback = if has_cb { Some(cb_addr) } else { None };
+        }
+        for slot in &mut self.timers {
+            slot.0.state(io);
+            slot.1.state(io);
         }
     }
 }

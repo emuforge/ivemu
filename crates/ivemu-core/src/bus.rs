@@ -182,15 +182,30 @@ impl Bus {
             return None;
         }
         match pc {
-            // Native CP1610 ISR wrapper ($1004..$101D) and idle loops ($1034..$103A) execute on CPU!
-            0x1004..=0x101D | 0x1034..=0x1036 | 0x1038..=0x103A => None,
+            // Native CP1610 ISR wrapper ($1004..$101D) and idle loops ($1FE8..$1FEE) execute on CPU!
+            0x1004..=0x101D | 0x1FE8..=0x1FEA | 0x1FEC..=0x1FEE => None,
 
             exec::BOOT_TRAP => {
                 self.exec_boot(cpu);
                 Some(200)
             }
+            // $1041: Re-enter EXEC header boot using the header pointer currently stored in $02F0
+            // (used by multi-header cartridges such as Bump 'n' Jump and Demo carts).
+            0x1041 => {
+                let base = self.system_ram[0x00F0];
+                let hdr_base = if base >= 0x4800 { base } else { 0x5000 };
+                self.exec_boot_header(cpu, hdr_base);
+                Some(200)
+            }
             exec::POST_TITLE_HOOK_RETURN => {
                 self.enter_title_screen(cpu);
+                Some(120)
+            }
+            // A `$500C` bit-7 hook that adds an offset to `R5` before `JR R5` (e.g. `ADDI #3, R5;
+            // JR R5`, as used by Sharp Shot and other Mattel cartridges) skips the EXEC title
+            // screen and proceeds directly to `$5004` (`MAIN`).
+            0x1FE1..=0x1FE6 => {
+                self.enter_game_main_direct(cpu);
                 Some(120)
             }
             exec::DEFAULT_ISR_TRAP => {
@@ -218,6 +233,11 @@ impl Bus {
             0x1126 => {
                 self.exec_default_isr(cpu);
                 Some(250)
+            }
+            // $14F1: EXEC object/collision tick helper (invoked via JSR R5 by Imagic games).
+            0x14F1 => {
+                exec::return_r5(cpu);
+                Some(48)
             }
             // $1668: Sign-extend low byte of R0 to 16 bits.
             0x1668 => {
@@ -254,6 +274,26 @@ impl Bus {
                 cpu.flag_z = res == 0;
                 exec::return_r5(cpu);
                 Some(40)
+            }
+            // $16B2 / $16B4 / $16CF: EXEC MOB / object table loader into $031D..$035C. Copies
+            // bidecle descriptors from ROM pointer R1 into System RAM R2 without clobbering R2.
+            0x16B2 | 0x16B4 | 0x16CF => {
+                let dst = cpu.r[2];
+                if (0x031D..=0x035C).contains(&dst) && cpu.r[1] >= 0x4800 {
+                    let count = usize::from(cpu.r[0].clamp(1, 8));
+                    let mut src = cpu.r[1];
+                    for i in 0..count {
+                        let a = dst.wrapping_add(i as u16);
+                        if a > 0x035C {
+                            break;
+                        }
+                        let val = exec::read_bidecle(|p| self.read(p), src);
+                        self.write(a, val);
+                        src = src.wrapping_add(2);
+                    }
+                }
+                exec::return_r5(cpu);
+                Some(48)
             }
             // $1730 / $1731: Block copy R0 words from [R4++] to [R1++]. Proven by Atlantis,
             // B-17 Bomber, Beauty & the Beast, Demon Attack, Deep Pockets, AD&D Treasure of Tarmin,
@@ -318,6 +358,20 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(44)
             }
+            // $1838 / $1844 / $1A62: EXEC timer / process scheduler registration. R1 points to a
+            // bidecle callback entry in the cartridge process table; R0 gives the tick delay.
+            0x1838 | 0x1844 | 0x1A62 => {
+                let ptr = cpu.r[1];
+                if ptr >= 0x4800 {
+                    let cb = exec::read_bidecle(|p| self.read(p), ptr);
+                    if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                        let delay = (cpu.r[0] & 0x00FF).max(1);
+                        self.exec_state.schedule_timer(cb, delay);
+                    }
+                }
+                exec::return_r5(cpu);
+                Some(36)
+            }
             // $1867: Write NUL-terminated string at R1 to BACKTAB R4 with attribute word R3.
             0x1867 => {
                 self.exec_print_string_ptr(cpu);
@@ -345,6 +399,29 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(120)
             }
+            // $18FF / $1910: Get R0-digit number (1..=4) from keypad, echo to BACKTAB R1 with
+            // attribute in R2 ($1910) or R3 ($18FF), returning value in R0.
+            0x18FF | 0x1910 => {
+                let attr = if pc == 0x1910 { cpu.r[2] } else { cpu.r[3] };
+                let digits = usize::from(cpu.r[0].clamp(1, 4));
+                let dst = cpu.r[1];
+                let val = self.decode_keypad_digit().unwrap_or(1);
+                if (0x0200..=0x02EF).contains(&dst) {
+                    let card = 16 + (val % 10);
+                    self.write(dst, (card << 3) | (attr & !0x07F8));
+                    for i in 1..digits {
+                        let a = dst.wrapping_add(i as u16);
+                        if a <= 0x02EF {
+                            self.write(a, attr & !0x07F8);
+                        }
+                    }
+                }
+                cpu.r[0] = val;
+                cpu.flag_s = false;
+                cpu.flag_z = val == 0;
+                exec::return_r5(cpu);
+                Some(64)
+            }
             // $1A83: Silence PSG sound channels (clear volumes R11..R13, disable tones/noise).
             0x1A83 => {
                 self.psg.write(8, 0x3F);
@@ -354,12 +431,24 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(36)
             }
-            // $1BBB / $1BBE / $1F35: EXEC sound-effect / music routines where R5 points to sound
+            // $1AAD / $1ABD: EXEC sound queue / per-frame sound update (invoked via JSR R5).
+            0x1AAD | 0x1ABD => {
+                exec::return_r5(cpu);
+                Some(40)
+            }
+            // $1BBB / $1BBE / $1BBF: EXEC sound-effect / music routines where R5 points to sound
             // data and the return PC sits on the R6 stack (`PULR R7`). Proven by Q*bert, Lock 'N'
-            // Chase, Loco-Motion, Dracula, Hover Force, Body Slam!, Chip Shot, Spiker, Bomb Squad.
-            0x1BBB | 0x1BBE | 0x1F35 => {
+            // Chase, Loco-Motion, Dracula, Bomb Squad, Body Slam!, Spiker!, Turbo.
+            0x1BBB | 0x1BBE | 0x1BBF => {
                 cpu.r[6] = cpu.r[6].wrapping_sub(1);
                 cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(48)
+            }
+            // $1F35: EXEC helper invoked with `JSRD R4, $1F35` (INTV Corp Super Pro engine);
+            // returns via `JR R4`.
+            0x1F35 => {
+                cpu.set_pc(cpu.r[4]);
                 cpu.interruptible = true;
                 Some(48)
             }
@@ -435,6 +524,7 @@ impl Bus {
         }
         if let Some(w7000) = self.cartridge.read(0x7000)
             && (w7000 & 0x03FF) == 0x0003
+            && (self.cartridge.read(0x7001).unwrap_or(0) & 0x03FF) != 0x0003
         {
             self.exec_state.phase = ExecPhase::RunningGame;
             cpu.r[5] = exec::EXEC_MAIN_LOOP;
@@ -444,17 +534,19 @@ impl Bus {
             return;
         }
 
-        // Parse standard cartridge header at $5000..$5012.
-        let hdr = exec::parse_header(|a| self.read(a));
+        self.exec_boot_header(cpu, 0x5000);
+    }
+
+    /// Parses a cartridge header at `hdr_base`, applies STIC color defaults, and enters either
+    /// its `$500C` bit-7 post-title hook or our clean built-in title screen.
+    fn exec_boot_header(&mut self, cpu: &mut Cp1610, hdr_base: u16) {
+        let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
         self.exec_state.header = hdr;
 
-        // Apply header STIC border, display mode, and Color Stack defaults.
+        // Apply header STIC border and Color Stack defaults. Real EXEC boots in Color Stack mode
+        // (`read($0021)`); games that want Foreground/Background mode write `$0021` themselves.
         self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
-        if hdr.display_mode != 0 {
-            self.stic.write(0x21, 0, true); // FG/BG
-        } else {
-            let _ = self.stic.read(0x21, true); // Color Stack
-        }
+        let _ = self.stic.read(0x21, true);
         for (i, &c) in hdr.color_stack.iter().enumerate() {
             self.stic.write(0x28 + i as u16, u16::from(c), true);
         }
@@ -478,6 +570,34 @@ impl Bus {
         }
 
         self.enter_title_screen(cpu);
+    }
+
+    /// Launches the cartridge's `$5004` `MAIN` entry directly (used when a `$500C` bit-7 hook
+    /// skips the EXEC title screen via `ADDI #3, R5; JR R5`).
+    fn enter_game_main_direct(&mut self, cpu: &mut Cp1610) {
+        let start = self.exec_state.header.program_start;
+        if start >= 0x4800 && self.cartridge.is_mapped(start) {
+            self.exec_state.phase = ExecPhase::RunningGame;
+            self.exec_state.active_display = true;
+            for cell in &mut self.system_ram[..240] {
+                *cell = 0;
+            }
+            let hdr = self.exec_state.header;
+            self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
+            let _ = self.stic.read(0x21, true);
+            for (i, &c) in hdr.color_stack.iter().enumerate() {
+                self.stic.write(0x28 + i as u16, u16::from(c), true);
+            }
+            self.stic.write(0x20, 0, true);
+            self.write(cpu.r[6], exec::EXEC_MAIN_LOOP);
+            cpu.r[6] = cpu.r[6].wrapping_add(1);
+            cpu.r[5] = exec::EXEC_MAIN_LOOP;
+            cpu.set_pc(start);
+            cpu.flag_i = true;
+            cpu.interruptible = true;
+        } else {
+            self.enter_title_screen(cpu);
+        }
     }
 
     /// Renders our clean built-in title screen (using the cartridge's title string and year, with
@@ -568,11 +688,7 @@ impl Bus {
                         }
                         let hdr = self.exec_state.header;
                         self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
-                        if hdr.display_mode != 0 {
-                            self.stic.write(0x21, 0, true);
-                        } else {
-                            let _ = self.stic.read(0x21, true);
-                        }
+                        let _ = self.stic.read(0x21, true);
                         for (i, &c) in hdr.color_stack.iter().enumerate() {
                             self.stic.write(0x28 + i as u16, u16::from(c), true);
                         }
@@ -596,8 +712,25 @@ impl Bus {
                 }
             }
             ExecPhase::RunningGame => {
-                // Keep EXEC frame counter in scratchpad updated for games polling it.
-                let _ = self.exec_state.next_rng();
+                // Keep EXEC RNG seed ($035E) and scratchpad tick updated.
+                let rng = self.exec_state.next_rng();
+                self.system_ram[0x015E] = rng;
+                // If the CPU was idling in EXEC_MAIN_LOOP, dispatch any expired EXEC timer
+                // callback cleanly via the ISR return frame.
+                let sp = cpu.r[6];
+                let saved_pc = self.read(sp.wrapping_sub(8));
+                if (exec::EXEC_MAIN_LOOP..=exec::EXEC_MAIN_LOOP + 2).contains(&saved_pc)
+                    && let Some(cb) = self.exec_state.tick_timers()
+                {
+                    self.write(sp.wrapping_sub(8), exec::EXEC_MAIN_LOOP);
+                    for offset in 1..=7u16 {
+                        let v = self.read(sp.wrapping_sub(offset));
+                        self.write(sp.wrapping_sub(offset).wrapping_add(1), v);
+                    }
+                    self.write(sp.wrapping_sub(7), cb);
+                    self.write(sp, exec::EXEC_MAIN_LOOP);
+                    cpu.r[6] = sp.wrapping_add(1);
+                }
             }
             ExecPhase::Boot | ExecPhase::PostTitleHook => {}
         }
@@ -674,26 +807,41 @@ impl Bus {
             cpu.r[4] = start.wrapping_add(digits as u16);
         }
     }
+
+    /// Decodes a single keypad digit (`0..=9`) currently pressed on either hand controller.
+    fn decode_keypad_digit(&self) -> Option<u16> {
+        let kp = self.input.left.keypad | self.input.right.keypad;
+        for d in 0..9u16 {
+            if (kp & (1 << d)) != 0 {
+                return Some(d + 1);
+            }
+        }
+        if (kp & (1 << 10)) != 0 {
+            return Some(0);
+        }
+        None
+    }
 }
 
 impl CpuBus for Bus {
     fn read(&mut self, addr: u16) -> u16 {
+        let video_ok = self.in_vblank || !self.stic.is_display_active();
         match addr {
-            0x0000..=0x003F => self.stic.read(addr, self.in_vblank),
+            0x0000..=0x003F => self.stic.read(addr, video_ok),
             0x0080..=0x0081 => self.ivoice.read(addr).unwrap_or(0xFFFF),
             0x0100..=0x01EF => u16::from(self.scratch_ram[usize::from(addr - 0x0100)]),
             0x01F0..=0x01FF => u16::from(self.psg.read((addr & 0x000F) as u8)),
             0x0200..=0x035F => self.system_ram[usize::from(addr - 0x0200)],
             0x1000..=0x1FFF => self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF,
             0x3000..=0x37FF => {
-                if self.in_vblank {
+                if video_ok {
                     u16::from(self.grom[usize::from(addr - 0x3000)])
                 } else {
                     0xFFFF
                 }
             }
             0x3800..=0x3FFF => {
-                if self.in_vblank {
+                if video_ok {
                     u16::from(self.gram[usize::from(addr & 0x01FF)])
                 } else {
                     0xFFFF
@@ -704,8 +852,9 @@ impl CpuBus for Bus {
     }
 
     fn write(&mut self, addr: u16, value: u16) {
+        let video_ok = self.in_vblank || !self.stic.is_display_active();
         match addr {
-            0x0000..=0x003F => self.stic.write(addr, value, self.in_vblank),
+            0x0000..=0x003F => self.stic.write(addr, value, video_ok),
             0x0040..=0x005F => self.cartridge.write(addr, value),
             0x0080..=0x0081 => self.ivoice.write(addr, value),
             0x0100..=0x01EF => {
@@ -714,7 +863,7 @@ impl CpuBus for Bus {
             0x01F0..=0x01FF => self.psg.write((addr & 0x000F) as u8, (value & 0x00FF) as u8),
             0x0200..=0x035F => self.system_ram[usize::from(addr - 0x0200)] = value,
             0x3800..=0x3FFF => {
-                if self.in_vblank {
+                if video_ok {
                     self.gram[usize::from(addr & 0x01FF)] = (value & 0x00FF) as u8;
                 }
             }

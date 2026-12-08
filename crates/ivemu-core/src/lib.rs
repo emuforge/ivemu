@@ -331,4 +331,51 @@ mod tests {
         assert_eq!(a.framebuffer(), b.framebuffer());
         assert_eq!(a.audio_samples(), b.audio_samples());
     }
+
+    #[test]
+    fn post_title_hook_addi_3_skips_title_screen_to_main() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x30; // MAIN = $5030
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x14; // title = $5014
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080; // bit 7 = post-title hook
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'S');
+        words[0x0016] = 0;
+        // $5017: ADDI #3, R5; JR R5 (skips EXEC title screen -> MAIN at $5030)
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+        // $5030 (MAIN): MVII #$00AA, R0; MVO R0, $0200; JR R5
+        words[0x0030] = 0x02B8;
+        words[0x0031] = 0x00AA;
+        words[0x0032] = 0x0240;
+        words[0x0033] = 0x0200;
+        words[0x0034] = 0x00AF;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.exec_state.phase, exec::ExecPhase::RunningGame);
+        assert_eq!(c.bus.system_ram[0], 0x00AA);
+    }
+
+    #[test]
+    fn blanked_display_allows_gram_writes_outside_vblank() {
+        let rom = minimal_takeover_cart();
+        let mut c = Console::load(&rom, &Settings::standard()).unwrap();
+        // Before display is enabled, GRAM writes succeed even with in_vblank = false.
+        c.bus.in_vblank = false;
+        assert!(!c.bus.stic.is_display_active());
+        use iv_cp1610::Bus as _;
+        c.bus.write(0x3800, 0x5A);
+        assert_eq!(c.bus.read(0x3800), 0x5A);
+        // Once display is enabled for the frame, active-display GRAM writes outside VBlank are ignored.
+        c.bus.stic.write(0x20, 0, true);
+        c.bus.stic.end_vblank();
+        assert!(c.bus.stic.is_display_active());
+        c.bus.write(0x3800, 0xA5);
+        assert_eq!(c.bus.gram[0], 0x5A);
+    }
 }

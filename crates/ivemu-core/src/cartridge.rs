@@ -346,6 +346,7 @@ impl Cartridge {
                     "8K Atarisoft ($D000, $7000)",
                     &[(0x0000, 0xD000, 0x1000), (0x1000, 0x7000, 0x1000)],
                 ),
+                ("8K Atarisoft ($6000-$7FFF)", &[(0x0000, 0x6000, 0x2000)]),
                 ("8K 4800 ($4800-$67FF)", &[(0x0000, 0x4800, 0x2000)]),
             ]
         } else if len <= 12288 {
@@ -640,8 +641,9 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
 
     let mut score: i64 = 0;
 
-    // Check for a $7000 direct-boot entry sequence (e.g. `DIS` = 0x0003 followed by `MVII`).
-    if mapped[0x70] && (img[0x7000] & 0x03FF) == 0x0003 {
+    // Check for a $7000 direct-boot entry sequence (e.g. `DIS` = 0x0003 followed by a non-DIS
+    // instruction, avoiding false positives on repeated 0x03 graphics data at $7000).
+    if mapped[0x70] && (img[0x7000] & 0x03FF) == 0x0003 && (img[0x7001] & 0x03FF) != 0x0003 {
         score += 120;
     }
 
@@ -676,26 +678,49 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
         }
     }
 
-    // Scan all mapped ROM words for CP1610 3-word J/JSR (0x0004) targets pointing >= $4800.
-    for &(src_off, _dst, max_words) in segs {
+    // Scan all mapped ROM words for CP1610 3-word J/JSR (0x0004) targets and `SDBD; MVII`
+    // 16-bit data pointers >= $4800, rewarding both global mapping and local self-references
+    // within the containing segment (which disambiguates permuted multi-block ROMs).
+    for &(src_off, dst, max_words) in segs {
         if src_off >= words.len() {
             continue;
         }
-        let end = (src_off + max_words).min(words.len());
+        let count = max_words.min(words.len() - src_off);
+        let end = src_off + count;
+        let seg_start = usize::from(dst);
+        let seg_end = seg_start + count;
         let mut i = src_off;
         while i + 2 < end {
-            if (words[i] & 0x03FF) == 0x0004 {
+            let w0 = words[i] & 0x03FF;
+            if w0 == 0x0004 {
                 let w1 = words[i + 1] & 0x03FF;
                 let w2 = words[i + 2] & 0x03FF;
                 let target = ((w1 & 0x00FC) << 8) | w2;
                 if target >= 0x4800 {
                     if mapped[usize::from(target >> 8)] {
                         score += 3;
+                        let t = usize::from(target);
+                        if (seg_start..seg_end).contains(&t) {
+                            score += 2;
+                        }
                     } else {
                         score -= 4;
                     }
                 }
                 i += 3;
+            } else if w0 == 0x0001
+                && i + 3 < end
+                && (0x02B8..=0x02BF).contains(&(words[i + 1] & 0x03FF))
+            {
+                let ptr = (words[i + 2] & 0x00FF) | ((words[i + 3] & 0x00FF) << 8);
+                if ptr >= 0x4800 {
+                    if mapped[usize::from(ptr >> 8)] {
+                        score += 2;
+                    } else {
+                        score -= 1;
+                    }
+                }
+                i += 4;
             } else {
                 i += 1;
             }
