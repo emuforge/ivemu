@@ -16,6 +16,7 @@
 //!   declared or left unmapped by ROM).
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Cursor, Read};
 
 use forge_state::{StateIo, Stateful};
@@ -103,6 +104,7 @@ impl Cartridge {
     }
 
     /// Loads the best cartridge entry from a `.zip` archive (plus optional `.cfg`).
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_zip(data: &[u8]) -> Result<Self, Error> {
         let mut archive =
             zip::ZipArchive::new(Cursor::new(data)).map_err(|e| Error::Archive(e.to_string()))?;
@@ -144,6 +146,11 @@ impl Cartridge {
             return Self::load_raw_bin(&bin, cfg_text.as_deref());
         }
         Err(Error::Archive("no .int, .bin, or .rom file found in archive".into()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load_zip(_data: &[u8]) -> Result<Self, Error> {
+        Err(Error::Archive("zip archives must be unpacked by the host on WebAssembly".into()))
     }
 
     /// Parses an Intellicart / Cuttle Cart 3 `.rom` image (`0xA8`, `0x41`, or `0x61`).

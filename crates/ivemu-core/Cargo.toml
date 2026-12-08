@@ -17,4 +17,8 @@ forge-state = { workspace = true }
 forge-ym2149 = { workspace = true }
 iv-cp1610 = { path = "../iv-cp1610" }
 sha1 = "0.10"
+
+# Native hosts unpack `.zip` archives directly so `.bin` + `.cfg` pairs stay together.
+# WebAssembly unpacks archives in the host (avoiding zip -> getrandom -> wasm-bindgen imports).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate"] }
