@@ -1,0 +1,144 @@
+# The releases that the lab runs (forge-sweep games.rs has the format). What identifies a
+# game is the SHA-1 of its cartridge bytes.
+# Retail licensed Intellivision cartridges only (the harness guides/rules.md).
+# Prototypes, betas, compilations, test cartridges, and BIOS dumps are left out.
+71b305f30283a11ccd594071a7e9ea06db6a2071	abpa-backgammon	world-71b305f3	ABPA Backgammon			
+4783cf6d52748e1cc4eb463033b79aee72db28cf	advanced-dungeons-dragons	usa-europe-4783cf6d	Advanced Dungeons & Dragons			
+b852997828af08224984e67425b7a79094dde5ba	advanced-dungeons-dragons	usa-europe-alt-b8529978	Advanced Dungeons & Dragons			
+deffe81ac52caa93401ca2aaed734a1fb69c498d	advanced-dungeons-dragons-treasure-of-tarmin	usa-europe-deffe81a	Advanced Dungeons & Dragons - Treasure of Tarmin			
+8bf07ba83bd0de42393187c6a3df60b8e341505d	armor-battle	usa-europe-fast-tanks-8bf07ba8	Armor Battle			
+fa5151423de4d8e4fe3d4307cb7aa9ff5207a32a	armor-battle	usa-europe-slow-tanks-fa515142	Armor Battle			
+d3529cad339b3fd5c67b4f503e9360188be9d3e8	astrosmash	usa-europe-d3529cad	Astrosmash			
+094b207668c03a6d903270490f495ddc237cd8d7	atlantis	usa-europe-094b2076	Atlantis			
+2e3461853f60a1928c5c93bb23deb9229e0230c9	auto-racing	world-car-relative-steering-2e346185	Auto Racing			
+cb01c33066ee9e9bff254c5bf6e627ec19dc13fc	auto-racing	world-screen-relative-steering-cb01c330	Auto Racing			
+e1ef8a5102b1fc14321f83864d1f6e0e0ce5acf4	b-17-bomber	usa-europe-e1ef8a51	B-17 Bomber			
+1faa1d401bc7484492f3e1de433ed73019cbb5b5	beamrider	usa-europe-1faa1d40	Beamrider			
+1b6fd19e745e50e8ea679bd5adfb719d1f276bc5	beauty-the-beast	usa-europe-1b6fd19e	Beauty & the Beast			
+c82058d9678fe2453b0f9b7a4a0864af802f6eb9	blockade-runner	usa-c82058d9	Blockade Runner			
+49b474d0317cc0e6c83ce77ba46d5ded2ec56005	body-slam-super-pro-wrestling	usa-49b474d0	Body Slam! - Super Pro Wrestling			
+bc19d31e771ea3b99aa2e2326da540057e54703c	bomb-squad	usa-europe-bc19d31e	Bomb Squad			
+24a10945009acadfe502a5bd5fb5b960885716f4	boxing	world-24a10945	Boxing			
+9c9d1852ad9453ca2faff46ee443b3f5fbe52256	bump-n-jump	usa-europe-9c9d1852	Bump 'n' Jump			
+eacd83365da40a1a3d6c77ca2da4a0393460e02f	burgertime	usa-europe-eacd8336	BurgerTime			
+a0ef9a23976de6ee88c1f970a6585ded2a2b8c04	buzz-bombers	usa-europe-a0ef9a23	Buzz Bombers			
+13aa104e884701d74e144b85b9583579d1980e80	carnival	usa-europe-13aa104e	Carnival			
+97c69dc3da5aee80e6ef1baf90b6c3ec8025abff	centipede	usa-97c69dc3	Centipede			
+a402bcc8d1e50febc01ac2d91237742192aff7c7	championship-tennis	usa-europe-a402bcc8	Championship Tennis			
+fc9dc2c50f7907f499202a5b68df970d51b9d218	checkers	usa-europe-fc9dc2c5	Checkers			
+4fef3342c0e7100113b4022e4395ad552fddacf1	checkers	usa-europe-revision-4fef3342	Checkers			
+94efb14c0ca0a4921ebe300d40365eb6f75fcda5	chip-shot-super-pro-golf	usa-94efb14c	Chip Shot - Super Pro Golf			
+40a1418e2768991f82e6d453e598ac2170b981ad	commando	usa-40a1418e	Commando			
+3d467d13e34e231971e8aef86968f199c145b9b2	congo-bongo	usa-3d467d13	Congo Bongo			
+85af8649c04198b00cecdea2661192db6631dc80	defender	usa-85af8649	Defender			
+d6054e8ead16f3e076c26880fe641543e8519e18	demon-attack	usa-europe-d6054e8e	Demon Attack			
+6e281043c7bb37b20cfc48cfefb5f28922b3a3ce	dig-dug	usa-6e281043	Dig Dug			
+b55d83d2f5b2bf408ea696d6b7d56e71782c3507	diner	usa-b55d83d2	Diner			
+93807afeee023ce6c787b073705c8bf32bbd8abf	donkey-kong	usa-europe-93807afe	Donkey Kong			
+9d983308ef7051eef0c324e696776a6f9b9c38d4	donkey-kong-junior	usa-europe-9d983308	Donkey Kong Junior			
+d211da07ab620854ee7a2de3bc103d71d649612f	dracula	usa-europe-d211da07	Dracula			
+dd6b105c7de9f29e98f11466b063b477af7c3260	dragonfire	usa-europe-dd6b105c	Dragonfire			
+f8a3224023b0dd27bc4a38b722e2d8016b08ce73	dreadnaught-factor-the	usa-f8a32240	Dreadnaught Factor, The			
+4da7b8ad3575a8d036a38bcc2c70903a443da602	duncan-s-thin-ice	usa-4da7b8ad	Duncan's Thin Ice			
+aa1f233b84d55e5756c10c9a3fdf9dbc963fa945	electric-company-the-math-fun	usa-europe-forward-entry-aa1f233b	Electric Company, The - Math Fun			
+6cdb18d1dd3cd57058263904934b37d4713342e6	electric-company-the-math-fun	usa-europe-reverse-entry-6cdb18d1	Electric Company, The - Math Fun			
+d3934c328465f0fb423e6a43fcc57018b78da6b9	electric-company-the-word-fun	usa-europe-d3934c32	Electric Company, The - Word Fun			
+49646878c9698c9749b3665110acde0906b8f69c	fathom	usa-europe-49646878	Fathom			
+58842e4425ad5a8f6ec65528c4b485039057f289	frog-bog	world-58842e44	Frog Bog			
+c84f2a2f0007de06057f7e22a489f76def482c86	frogger	usa-europe-c84f2a2f	Frogger			
+5bd74fd0246da1441f4af76dc9592f7809f8a821	happy-trails	usa-europe-5bd74fd0	Happy Trails			
+bd024190395a6d5c9aecadb49d59511e265ff7b3	horse-racing	world-bd024190	Horse Racing			
+2d96762d78a63f606b74c6619f3b2b82c381fcce	hover-force	usa-2d96762d	Hover Force			
+d70bd2d71227faba51de575df110818ed50bdee7	ice-trek	usa-europe-d70bd2d7	Ice Trek			
+9b41596eb18554675068b0377acf83a970bb8dc7	jetsons-ways-with-words-the	usa-9b41596e	Jetsons' Ways with Words, The			
+9ceab1a49090c4d8b55b3e85c845b1d3a5537ddb	kool-aid-man	usa-9ceab1a4	Kool-Aid Man			
+ca3f0d52fc077c98becefe3e566895807840152a	lady-bug	usa-europe-ca3f0d52	Lady Bug			
+b5167ef37da223d9d672c80b56b1fe20a6cca401	las-vegas-poker-blackjack	world-1978-b5167ef3	Las Vegas Poker & Blackjack			
+a6c03e253e615a06f838e623df5f557636fdf8e1	las-vegas-poker-blackjack	world-1979-a6c03e25	Las Vegas Poker & Blackjack			
+b7773c3cc93afe4820287c3f1c14345a1a14e1ee	las-vegas-roulette	world-b7773c3c	Las Vegas Roulette			
+6eeaeb4ca39d30b6255814cd9f92cf8d092c393d	learning-fun-i-math-master-factor-fun	usa-6eeaeb4c	Learning Fun I - Math Master, Factor Fun			
+134af61bc7b06489d35a7474f8a29ef80db6f332	learning-fun-ii-word-wizard-memory-fun	usa-134af61b	Learning Fun II - Word Wizard, Memory Fun			
+08454a5f7b44730aa8249623785dd7a6471ab98f	lock-n-chase	usa-europe-08454a5f	Lock 'N' Chase			
+3958c1d400a76a9534e05f03fb34efe90f32f113	lock-n-chase	usa-europe-alt-3958c1d4	Lock 'N' Chase			
+4c324d88a03255dd1816214462151fd16ca8625c	lock-n-chase	usa-europe-v1-1-4c324d88	Lock 'N' Chase			
+a5479d68f90d77234b6acc4d7ee93a356d5fd961	loco-motion	usa-a5479d68	Loco-Motion			
+5e83a945f231f55d5ddfa9527f9b94da06e77058	major-league-baseball	world-5e83a945	Major League Baseball			
+f1d505b51d9516f4bcd9c4f7231553fa9d4c13c7	masters-of-the-universe-the-power-of-he-man	usa-europe-f1d505b5	Masters of the Universe - The Power of He-Man			
+77d50b806adbeb49cc9849bb107220eeed118d26	melody-blaster	usa-europe-77d50b80	Melody Blaster			
+1390f0076470504037720b20f84404d502988231	microsurgeon	usa-europe-1390f007	Microsurgeon			
+fcb2e2dd2bacbe08c6e04c6460e574e1014b4331	mind-strike	usa-europe-fcb2e2dd	Mind Strike			
+1cf301a48856cff7ac5e2162889fd0f3956d911c	minotaur	usa-1cf301a4	Minotaur			
+2e6760f418f4e54a244fe1baa57e573573cc1b7d	mission-x	usa-europe-2e6760f4	Mission X			
+109e0a05e73239962ded327827c7957960802744	motocross	usa-europe-109e0a05	Motocross			
+8ce72d2e4e3c44a9a34c6488f3bf07ea47767160	motocross	usa-europe-alt-8ce72d2e	Motocross			
+7cbb5fce8b9d44412b98d32a5ea752ec51590785	mountain-madness-super-pro-skiing	usa-7cbb5fce	Mountain Madness - Super Pro Skiing			
+fd942dde74c6006a70dbc6902a2e0ed416edaa55	mouse-trap	usa-europe-fd942dde	Mouse Trap			
+6dd81b2b7e2405be87f8253be62888ff51712b85	mr-basic-meets-bits-n-bytes	usa-europe-6dd81b2b	Mr. BASIC Meets Bits 'N Bytes			
+3524384c2e096f22b7cb9608e0a8b9c78f4ef458	nasl-soccer	world-3524384c	NASL Soccer			
+9c855e864cf926dfd3d09c071e499d7ccd537908	nba-basketball	usa-europe-9c855e86	NBA Basketball			
+525dffeb7b53c88bd2e8076c421388ed72e2c90d	nfl-football	world-525dffeb	NFL Football			
+3395c6764f60d90d96966b28ee96742b5782d59f	nhl-hockey	world-3395c676	NHL Hockey			
+13e321593daf93c2e3e964a05e43e4bb21da6ea6	night-stalker	world-13e32159	Night Stalker			
+ca18f2938168ec681ee34cb25a08c87b752a5024	nova-blast	usa-europe-ca18f293	Nova Blast			
+efb5b9975b3e09c00a216a65662981394cfebbf7	pac-man	usa-atarisoft-efb5b997	Pac-Man			
+48023975e4ba875b745b5b9aac0fb562922b50c3	pac-man	usa-intv-corp-48023975	Pac-Man			
+71a2bf83f18fdbf4db3af66681fcfa506bf0d31c	pba-bowling	world-71a2bf83	PBA Bowling			
+5bbbdadb74fe62546594a4778928cf1287016083	pga-golf	world-5bbbdadb	PGA Golf			
+c24bf2e31ce331fac4ca5012501bde7f5bd94adb	pinball	usa-c24bf2e3	Pinball			
+1f4087be2c0a51ed08e49e6498794a9d26dc0d65	pitfall	usa-europe-1f4087be	Pitfall!			
+7a606d908d6d25b1f6033dbacc997ea813576d94	pole-position	usa-7a606d90	Pole Position			
+fc468df3ab11c52f157a0c6b881c61f43cb5c88a	popeye	usa-europe-fc468df3	Popeye			
+49290f41b4dd6a9e088b1cad2b1bbe48238b441f	q-bert	usa-europe-49290f41	Q-bert			
+3eea6f5c02942eb3ac96967e3b667911459d09f8	reversi	usa-europe-3eea6f5c	Reversi			
+6c1aa94983c25ed484cc85dadabf0102b5c46726	river-raid	usa-europe-6c1aa949	River Raid			
+918e59d79672577b8b327c5d00c95d03e5e0c920	royal-dealer	usa-europe-918e59d7	Royal Dealer			
+34ebad8a58a9cb68fccfe11c4dc6fe93b4a57471	royal-dealer	usa-europe-alt-34ebad8a	Royal Dealer			
+a6a60d4c17866a790351eebec9603890deeda0ff	safecracker	usa-europe-a6a60d4c	Safecracker			
+4e8b7c7308162f58d36b4afe748a408f8e40c63b	scooby-doo-s-maze-chase	usa-europe-4e8b7c73	Scooby Doo's Maze Chase			
+ccb48a11f3cbfa580f2c6a1012c8d794eee9a5ec	sea-battle	world-ccb48a11	Sea Battle			
+e7c2aff48dac09f2c04b867c00a587c00c0c541f	sewer-sam	usa-e7c2aff4	Sewer Sam			
+53d10e890571ef67d39874582f3668b29c580590	shark-shark	usa-europe-53d10e89	Shark! Shark!			
+0a0230a5c06f3593d683458aec3d81654904f16d	sharp-shot	usa-europe-0a0230a5	Sharp Shot			
+ba455f1df7a4badddb129c724f2e9aca46d6f636	slam-dunk-super-pro-basketball	usa-ba455f1d	Slam Dunk - Super Pro Basketball			
+35e27d918cad45129fcc3924fbb4f2fef8f31776	slap-shot-super-pro-hockey	usa-35e27d91	Slap Shot - Super Pro Hockey			
+9d5c237c7fb1cf3c444f916e84ee4180d9732c4c	snafu	world-9d5c237c	SNAFU			
+2d8ddc0881b63b2f691a97eab182ed4c3ca56816	space-armada	world-2d8ddc08	Space Armada			
+5aa473556905c3754633bedebf99785bb37c9786	space-battle	world-5aa47355	Space Battle			
+d6036c7e7c0da20878fd7acc9f6b476135d1e8d1	space-battle	world-v1-1-d6036c7e	Space Battle			
+e7e4b8ad30ee69cd9e75f2b3e3d94b75e7288110	space-hawk	usa-europe-e7e4b8ad	Space Hawk			
+954d5911a3a41e8f9b4664ab4f60484b2d2648b3	space-spartans	usa-europe-954d5911	Space Spartans			
+cbc9b04ed52034283cd307ed5d3b2843e70f0409	spiker-super-pro-volleyball	usa-cbc9b04e	Spiker - Super Pro Volleyball			
+8547b9cf117ed1a1caf0953a8b545587206dc4f7	stadium-mud-buggies	usa-8547b9cf	Stadium Mud Buggies			
+31cf8f77d889c48d2b31670e58b2ec38187f2748	stampede	usa-europe-31cf8f77	Stampede			
+17c37fbc5ff14c55931ae27e21603dff3db66dbe	star-strike	world-17c37fbc	Star Strike			
+b2995abe45c57e85c36927ba82c428bfbe06cb70	star-wars-the-empire-strikes-back	usa-europe-b2995abe	Star Wars - The Empire Strikes Back			
+8b09884a69f4aa8663f42a201dd70df98f4da0fc	sub-hunt	usa-europe-8b09884a	Sub Hunt			
+9eced3a6d0ca3a303793d96050dbec2ab1f35df6	super-cobra	usa-europe-9eced3a6	Super Cobra			
+51dfca097cf63623d52ad1e49baa703a61b8da11	super-pro-decathlon	usa-51dfca09	Super Pro Decathlon			
+08c97d4e23b8033d9437241c1f4d8a1486d1e9ea	super-pro-football	usa-08c97d4e	Super Pro Football			
+383a774973db126c1e17e88de939bcea29bbd220	super-pro-football	usa-revision-383a7749	Super Pro Football			
+6beb8682f75e2616009faeabc08e88871fc172bd	swords-serpents	usa-europe-6beb8682	Swords & Serpents			
+e500b803cba6e73228a919fdedc109f0022cee3a	tennis	world-e500b803	Tennis			
+79c4b9f26528ee662ce11a1ca7588aed33ee87ac	thin-ice	usa-79c4b9f2	Thin Ice			
+e1e1a3992045cc873d09a0e92d6e7955f1d67936	thunder-castle	usa-e1e1a399	Thunder Castle			
+de35812076bda03999a55b2969a67299ccfb83c4	tower-of-doom	usa-de358120	Tower of Doom			
+6c1011b98ac76653632fd13e93466802f7d4dea9	triple-action	world-6c1011b9	Triple Action			
+96e1cce14fbfa0a885759a1c836846f751e293a2	triple-challenge-chess-checkers-backgammon	usa-96e1cce1	Triple Challenge - Chess, Checkers, Backgammon			
+a84392c29a69a7bff5f1b521a0e836622405180a	tron-deadly-discs	usa-europe-a84392c2	TRON Deadly Discs			
+8d4eba89b8edb4c51ff0e2e4914e73f2a07bc9a6	tron-maze-a-tron	usa-europe-8d4eba89	TRON Maze-A-Tron			
+6dc430d70c71ca0eca20c4751d397059946573be	tron-solar-sailer	usa-europe-6dc430d7	TRON Solar Sailer			
+63fadc61f9fe850bead7df76ed915ea00e569cb5	tropical-trouble	usa-europe-63fadc61	Tropical Trouble			
+b4ca75d4b6c4e937aa021e23e0fb98ef707705c7	truckin	usa-b4ca75d4	Truckin'			
+23a4aafcbf5449ef0f8a684e2f87e85761e83af7	turbo	usa-europe-23a4aafc	Turbo			
+12a96e4111082f1cf5bee27f850f28e20009681b	tutankham	usa-europe-12a96e41	Tutankham			
+f93df55f45ee9b589db5763cefe6742860b38e79	us-ski-team-skiing	world-f93df55f	US Ski Team Skiing			
+4ccf494f9664d5b9e05237d1bc2eee8a7830f067	uscf-chess	usa-europe-4ccf494f	USCF Chess			
+d72d2a9817e75039d57b1ec877dfe2b96a306b61	utopia	usa-europe-d72d2a98	Utopia			
+dab5bc9f2ba1ee97aa8e0bcaf0d5d5c242b607b2	vectron	usa-europe-dab5bc9f	Vectron			
+ec7c70dbec461c9ec5ce0d37290c5ed7116d537c	venture	usa-europe-ec7c70db	Venture			
+b3c429b046a75384e02568708b7029e725073dc7	white-water	usa-europe-b3c429b0	White Water!			
+9941ad46b479cafbca0d8c990e8ee76a52628436	world-championship-baseball	usa-9941ad46	World Championship Baseball			
+91ed4563246fbbf7cdc02d52b96f2e053fa2b3be	world-cup-soccer	usa-europe-91ed4563	World Cup Soccer			
+8aef03392f53bc947e4f521a29f31a3c32d01104	world-series-major-league-baseball	usa-8aef0339	World Series Major League Baseball			
+e1f3c3aab41cb1850771cd566acd6fe4c1161041	worm-whomper	usa-europe-e1f3c3aa	Worm Whomper			
+e46a7e8d118b33a0a17130cf27bc8a4b1d2f93e2	zaxxon	usa-europe-e46a7e8d	Zaxxon			

@@ -338,6 +338,14 @@ impl Cartridge {
                 ("8K Mattel ($5000-$6FFF)", &[(0x0000, 0x5000, 0x2000)]),
                 ("8K Split ($5000, $D000)", &[(0x0000, 0x5000, 0x1000), (0x1000, 0xD000, 0x1000)]),
                 ("8K Split ($5000, $9000)", &[(0x0000, 0x5000, 0x1000), (0x1000, 0x9000, 0x1000)]),
+                (
+                    "8K Atarisoft ($5000, $7000)",
+                    &[(0x0000, 0x5000, 0x1000), (0x1000, 0x7000, 0x1000)],
+                ),
+                (
+                    "8K Atarisoft ($D000, $7000)",
+                    &[(0x0000, 0xD000, 0x1000), (0x1000, 0x7000, 0x1000)],
+                ),
                 ("8K 4800 ($4800-$67FF)", &[(0x0000, 0x4800, 0x2000)]),
             ]
         } else if len <= 12288 {
@@ -357,6 +365,10 @@ impl Cartridge {
                 (
                     "12K ($5000-$6FFF, $7000-$7FFF)",
                     &[(0x0000, 0x5000, 0x2000), (0x2000, 0x7000, 0x1000)],
+                ),
+                (
+                    "12K Atarisoft ($D000-$EFFF, $7000-$7FFF)",
+                    &[(0x0000, 0xD000, 0x2000), (0x2000, 0x7000, 0x1000)],
                 ),
             ]
         } else if len <= 16384 {
@@ -380,6 +392,14 @@ impl Cartridge {
                 (
                     "16K ($5000-$6FFF, $7000-$7FFF, $D000-$DFFF)",
                     &[(0x0000, 0x5000, 0x2000), (0x2000, 0x7000, 0x1000), (0x3000, 0xD000, 0x1000)],
+                ),
+                (
+                    "16K Atarisoft ($D000-$EFFF, $7000-$7FFF, $9000-$9FFF)",
+                    &[(0x0000, 0xD000, 0x2000), (0x2000, 0x7000, 0x1000), (0x3000, 0x9000, 0x1000)],
+                ),
+                (
+                    "16K Atarisoft ($D000-$EFFF, $7000-$7FFF, $F000-$FFFF)",
+                    &[(0x0000, 0xD000, 0x2000), (0x2000, 0x7000, 0x1000), (0x3000, 0xF000, 0x1000)],
                 ),
                 (
                     "16K ($4800-$67FF, $D000-$DFFF, $F000-$FFFF)",
@@ -417,7 +437,8 @@ impl Cartridge {
         let mut best_score = i64::MIN;
 
         for (idx, &(_, segs)) in candidates.iter().enumerate() {
-            let score = score_layout(words, segs);
+            // Small canonical tie-breaker for the primary Mattel standard layout (idx 0).
+            let score = score_layout(words, segs) + if idx == 0 { 10 } else { 0 };
             if score > best_score {
                 best_score = score;
                 best_idx = idx;
@@ -619,39 +640,65 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
 
     let mut score: i64 = 0;
 
-    // Check EXEC cartridge header at $5000: bidecle start ($5004/$5005) and title ($500A/$500B).
+    // Check for a $7000 direct-boot entry sequence (e.g. `DIS` = 0x0003 followed by `MVII`).
+    if mapped[0x70] && (img[0x7000] & 0x03FF) == 0x0003 {
+        score += 120;
+    }
+
+    // Check EXEC cartridge header at $5000: all 6 bidecle pointers ($5000..$500B).
     if mapped[0x50] {
-        let start = (img[0x5004] & 0xFF) | ((img[0x5005] & 0xFF) << 8);
-        let title = (img[0x500A] & 0xFF) | ((img[0x500B] & 0xFF) << 8);
-        if start >= 0x4800 && mapped[usize::from(start >> 8)] {
-            score += 40;
+        for &(hdr_addr, weight) in &[
+            (0x5000usize, 15i64), // MOB pic base
+            (0x5002, 15),         // Process table
+            (0x5004, 60),         // Program start address (MAIN)
+            (0x5006, 15),         // BG pic base
+            (0x5008, 15),         // GRAM pic base
+            (0x500A, 40),         // Title string
+        ] {
+            let ptr = (img[hdr_addr] & 0xFF) | ((img[hdr_addr + 1] & 0xFF) << 8);
+            if ptr >= 0x4800 {
+                if mapped[usize::from(ptr >> 8)] {
+                    score += weight;
+                } else {
+                    score -= weight;
+                }
+            }
         }
-        if title >= 0x4800 && mapped[usize::from(title >> 8)] {
-            score += 20;
+        // Check that the title string at $500A starts with a plausible copyright year (70..=110)
+        // and printable ASCII characters.
+        let title = usize::from((img[0x500A] & 0xFF) | ((img[0x500B] & 0xFF) << 8));
+        if title >= 0x4800 && title + 3 < 65536 && mapped[title >> 8] {
+            let yr = img[title] & 0xFF;
+            let c1 = img[title + 1] & 0xFF;
+            if (70..=110).contains(&yr) && (c1 == 0 || (0x20..=0x7E).contains(&c1)) {
+                score += 50;
+            }
         }
     }
 
-    // Scan for CP1610 3-word J/JSR (0x0004) targets pointing outside EXEC/RAM (>= 0x4800).
-    let scan_end = words.len().min(8192);
-    let mut i = 0;
-    while i + 2 < scan_end {
-        if (words[i] & 0x03FF) == 0x0004 {
-            let w1 = words[i + 1] & 0x03FF;
-            let w2 = words[i + 2] & 0x03FF;
-            let target = ((w1 & 0x00FC) << 8) | w2;
-            if target >= 0x4800 {
-                // Only weight targets outside the shared $5000-$6FFF base so upper banks decide.
-                if !(0x5000..=0x6FFF).contains(&target) {
+    // Scan all mapped ROM words for CP1610 3-word J/JSR (0x0004) targets pointing >= $4800.
+    for &(src_off, _dst, max_words) in segs {
+        if src_off >= words.len() {
+            continue;
+        }
+        let end = (src_off + max_words).min(words.len());
+        let mut i = src_off;
+        while i + 2 < end {
+            if (words[i] & 0x03FF) == 0x0004 {
+                let w1 = words[i + 1] & 0x03FF;
+                let w2 = words[i + 2] & 0x03FF;
+                let target = ((w1 & 0x00FC) << 8) | w2;
+                if target >= 0x4800 {
                     if mapped[usize::from(target >> 8)] {
                         score += 3;
                     } else {
-                        score -= 2;
+                        score -= 4;
                     }
                 }
+                i += 3;
+            } else {
+                i += 1;
             }
-            i += 3;
-        } else {
-            i += 1;
         }
     }
 

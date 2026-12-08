@@ -1,0 +1,21 @@
+[package]
+name = "ivemu-wasm"
+description = "ivemu as a WebAssembly core: forge's Wasm adapter over ivemu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "ivemu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+ivemu = { path = "../ivemu", default-features = false }
+forge-wasm.workspace = true

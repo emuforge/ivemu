@@ -205,65 +205,193 @@ impl Bus {
                 Some(12)
             }
 
-            // ---- Well-known public EXEC utility subroutines ----
-            // $1738 / $1867: EXEC wait-for-interrupt / RNG / utility stubs
-            0x1738 => {
-                // Clear screen / fill memory helper or RNG: return clean random word in R0.
-                let r = self.exec_state.next_rng();
-                cpu.r[0] = r;
-                exec::return_r5(cpu);
-                Some(24)
+            // ---- Publicly documented EXEC utility subroutines (Intellivision Wiki) ----
+            // $108F: EXEC main idle / process-dispatch loop (games jump here with `J $108F` after
+            // initialization; enable interrupts and enter our EXEC main loop).
+            0x108F => {
+                cpu.flag_i = true;
+                cpu.set_pc(exec::EXEC_MAIN_LOOP);
+                cpu.interruptible = true;
+                Some(12)
             }
-            // $187B: Print string to BACKTAB (`R0` = color/flags, `R1` = string ptr, `R4` = BACKTAB dst)
-            0x187B => {
-                self.exec_print_string(cpu);
-                exec::return_r5(cpu);
-                Some(80)
+            // $1126: EXEC VBlank routine (VBL) — keep display enabled and run EXEC VBlank tasks.
+            0x1126 => {
+                self.exec_default_isr(cpu);
+                Some(250)
             }
-            // $189D: Print number / score helper
-            0x189D => {
+            // $1668: Sign-extend low byte of R0 to 16 bits.
+            0x1668 => {
+                let res = (cpu.r[0] as u8 as i8 as i16) as u16;
+                cpu.r[0] = res;
+                cpu.flag_s = (res & 0x8000) != 0;
+                cpu.flag_z = res == 0;
+                exec::return_r5(cpu);
+                Some(20)
+            }
+            // $167D: Generate pseudo-random R0-bit integer (0 .. (1 << R0) - 1), result in R0.
+            // Proven by Air Strike (R0=2), Atlantis/Commando/Deep Pockets (R0=1), B-17 Bomber (R0=8).
+            0x167D => {
+                let bits = cpu.r[0] & 0x0F;
+                let raw = self.exec_state.next_rng();
+                let res = if bits == 0 { raw } else { raw & ((1u16 << bits) - 1) };
+                cpu.r[0] = res;
+                cpu.flag_s = (res & 0x8000) != 0;
+                cpu.flag_z = res == 0;
+                exec::return_r5(cpu);
+                Some(32)
+            }
+            // $169E: Generate pseudo-random number in 0..R0 (or 16-bit if R0 == 0), result in R0.
+            0x169E => {
+                let bound = cpu.r[0];
+                let raw = self.exec_state.next_rng();
+                let res = if bound == 0 {
+                    raw
+                } else {
+                    ((u32::from(raw) * u32::from(bound)) >> 16) as u16
+                };
+                cpu.r[0] = res;
+                cpu.flag_s = (res & 0x8000) != 0;
+                cpu.flag_z = res == 0;
                 exec::return_r5(cpu);
                 Some(40)
             }
-            // $1867: Read random number into R0 (0..R0-1 or 16-bit)
-            0x1867 => {
-                let r = self.exec_state.next_rng();
-                cpu.r[0] = r;
+            // $1730 / $1731: Block copy R0 words from [R4++] to [R1++]. Proven by Atlantis,
+            // B-17 Bomber, Beauty & the Beast, Demon Attack, Deep Pockets, AD&D Treasure of Tarmin,
+            // Sea Battle, and Tropical Trouble. Leaves R4 and R1 advanced by count, R0 = 0.
+            0x1730 | 0x1731 => {
+                let count = cpu.r[0];
+                let mut dst = cpu.r[1];
+                let mut src = cpu.r[4];
+                for _ in 0..count {
+                    let w = self.read(src);
+                    self.write(dst, w);
+                    src = src.wrapping_add(1);
+                    dst = dst.wrapping_add(1);
+                }
+                cpu.r[0] = 0;
+                cpu.r[1] = dst;
+                cpu.r[4] = src;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
                 exec::return_r5(cpu);
-                Some(24)
+                Some(20 + u32::from(count) * 18)
             }
-            // $1D4E / $1D6E / $1D79: Block clear / fill / copy routines used by Mattel games
-            0x1D4E => {
-                // Fill R1 words at R4 with 0
-                let count = cpu.r[1];
+            // $1738 / $1739: Zero R0 words starting at R4 (count in R0, dst in R4). Proven by
+            // Astrosmash, BurgerTime, Auto Racing, Popeye, Star Wars ESB, and Las Vegas Roulette.
+            0x1738 | 0x1739 => {
+                let count = cpu.r[0];
                 let mut dst = cpu.r[4];
                 for _ in 0..count {
                     self.write(dst, 0);
                     dst = dst.wrapping_add(1);
                 }
+                cpu.r[0] = 0;
                 cpu.r[4] = dst;
-                cpu.r[1] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
                 exec::return_r5(cpu);
-                Some(16 + u32::from(count) * 8)
+                Some(20 + u32::from(count) * 16)
             }
-            0x1D6E => {
-                // Fill R1 words at R4 with R0
-                let val = cpu.r[0];
-                let count = cpu.r[1];
+            // $1741 / $1742: Fill R0 words starting at R4 with value in R1.
+            0x1741 | 0x1742 => {
+                let count = cpu.r[0];
+                let val = cpu.r[1];
                 let mut dst = cpu.r[4];
                 for _ in 0..count {
                     self.write(dst, val);
                     dst = dst.wrapping_add(1);
                 }
+                cpu.r[0] = 0;
                 cpu.r[4] = dst;
-                cpu.r[1] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
                 exec::return_r5(cpu);
-                Some(16 + u32::from(count) * 8)
+                Some(20 + u32::from(count) * 16)
             }
-            0x1D79 => {
-                // Copy R1 words from R4 to R5 (or R3 to R4)
+            // $17C1: Push registers R1..R4 onto the R6 stack.
+            0x17C1 => {
+                for r in 1..=4 {
+                    let sp = cpu.r[6];
+                    self.write(sp, cpu.r[r]);
+                    cpu.r[6] = sp.wrapping_add(1);
+                }
                 exec::return_r5(cpu);
-                Some(24)
+                Some(44)
+            }
+            // $1867: Write NUL-terminated string at R1 to BACKTAB R4 with attribute word R3.
+            0x1867 => {
+                self.exec_print_string_ptr(cpu);
+                exec::return_r5(cpu);
+                Some(80)
+            }
+            // $187B: Write inline NUL-terminated string immediately following JSR R5 to BACKTAB R4
+            // with attribute word R3, advancing R5 past the NUL terminator before returning.
+            0x187B => {
+                self.exec_print_string_inline(cpu);
+                exec::return_r5(cpu);
+                Some(80)
+            }
+            // $189E: Print decimal number R0 as R1 zero-padded digits with attribute R3 at
+            // BACKTAB R4 (advancing R4 past the field). Proven by BurgerTime, MLB, and MTE 201.
+            0x189E => {
+                self.exec_print_number(cpu, true);
+                exec::return_r5(cpu);
+                Some(120)
+            }
+            // $18C5: Print decimal number R0 as R1 space-padded digits with attribute R3 at
+            // BACKTAB R4 (leaving R4 at the beginning of the written field).
+            0x18C5 => {
+                self.exec_print_number(cpu, false);
+                exec::return_r5(cpu);
+                Some(120)
+            }
+            // $1A83: Silence PSG sound channels (clear volumes R11..R13, disable tones/noise).
+            0x1A83 => {
+                self.psg.write(8, 0x3F);
+                self.psg.write(11, 0);
+                self.psg.write(12, 0);
+                self.psg.write(13, 0);
+                exec::return_r5(cpu);
+                Some(36)
+            }
+            // $1BBB / $1BBE / $1F35: EXEC sound-effect / music routines where R5 points to sound
+            // data and the return PC sits on the R6 stack (`PULR R7`). Proven by Q*bert, Lock 'N'
+            // Chase, Loco-Motion, Dracula, Hover Force, Body Slam!, Chip Shot, Spiker, Bomb Squad.
+            0x1BBB | 0x1BBE | 0x1F35 => {
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(48)
+            }
+            // $1DDC: Multiply R0 * R1 -> R2.
+            0x1DDC => {
+                let prod = cpu.r[0].wrapping_mul(cpu.r[1]);
+                cpu.r[2] = prod;
+                cpu.flag_s = (prod & 0x8000) != 0;
+                cpu.flag_z = prod == 0;
+                exec::return_r5(cpu);
+                Some(120)
+            }
+            // $1DF8 / $1DFB: Unsigned divide R1 / R2 -> quotient in R0, remainder in R1.
+            0x1DF8 | 0x1DFB => {
+                let dividend = cpu.r[1];
+                let divisor = cpu.r[2];
+                if let Some(q) = dividend.checked_div(divisor) {
+                    cpu.r[0] = q;
+                    cpu.r[1] = dividend % divisor;
+                } else {
+                    cpu.r[0] = 0xFFFF;
+                    cpu.r[1] = dividend;
+                }
+                cpu.flag_s = (cpu.r[0] & 0x8000) != 0;
+                cpu.flag_z = cpu.r[0] == 0;
+                exec::return_r5(cpu);
+                Some(160)
+            }
+            // $1ED5: Cheer sound effect for R0 ticks.
+            0x1ED5 => {
+                exec::return_r5(cpu);
+                Some(32)
             }
             // Any other call into EXEC ROM: record for diagnostics and return safely via R5.
             other => {
@@ -283,20 +411,34 @@ impl Bus {
         self.stic.reset();
         self.psg.write(8, 0x3F);
 
-        // Standard EXEC system stack base is $02F0.
-        cpu.r[6] = 0x02F0;
+        // $02F0 holds the active cartridge header address ($5000); CP1610 stack starts at $02F1.
+        self.system_ram[0x00F0] = 0x5000;
+        cpu.r[6] = 0x02F1;
         // Install default EXEC VBlank ISR at $0100/$0101.
         self.scratch_ram[0] = (exec::DEFAULT_ISR_TRAP & 0xFF) as u8;
         self.scratch_ram[1] = (exec::DEFAULT_ISR_TRAP >> 8) as u8;
 
-        // Check early takeover hook at $4800 if mapped by the cartridge.
+        // Check early direct-boot hooks at $4800 and $7000 if mapped by the cartridge (e.g.
+        // Atarisoft titles and ECS-style direct-boot cartridges start with `DIS` at $7000).
         if let Some(w4800) = self.cartridge.read(0x4800)
             && w4800 != 0xFFFF
             && w4800 != 0x0000
         {
             self.exec_state.phase = ExecPhase::RunningGame;
+            self.write(cpu.r[6], exec::POST_TITLE_HOOK_RETURN);
+            cpu.r[6] = cpu.r[6].wrapping_add(1);
             cpu.r[5] = exec::POST_TITLE_HOOK_RETURN;
             cpu.set_pc(0x4800);
+            cpu.flag_i = false;
+            cpu.interruptible = true;
+            return;
+        }
+        if let Some(w7000) = self.cartridge.read(0x7000)
+            && (w7000 & 0x03FF) == 0x0003
+        {
+            self.exec_state.phase = ExecPhase::RunningGame;
+            cpu.r[5] = exec::EXEC_MAIN_LOOP;
+            cpu.set_pc(0x7000);
             cpu.flag_i = false;
             cpu.interruptible = true;
             return;
@@ -318,16 +460,18 @@ impl Bus {
         }
 
         // If $500C bit 7 is set, call the code immediately following the NUL-terminated title
-        // string (with return address POST_TITLE_HOOK_RETURN in R5). Third-party and homebrew
-        // games use this hook to take over the console directly without returning!
+        // string. Real EXEC has interrupts enabled (I=true) when entering this hook, so games
+        // that install a custom ISR without an explicit EIS begin receiving VBlank interrupts.
         if (hdr.flags & 0x0080) != 0 && hdr.title_ptr >= 0x4800 {
             let (_year, _title, after_nul) =
                 exec::read_title_string(|a| self.read(a), hdr.title_ptr);
             if self.cartridge.is_mapped(after_nul) {
                 self.exec_state.phase = ExecPhase::PostTitleHook;
+                self.write(cpu.r[6], exec::POST_TITLE_HOOK_RETURN);
+                cpu.r[6] = cpu.r[6].wrapping_add(1);
                 cpu.r[5] = exec::POST_TITLE_HOOK_RETURN;
                 cpu.set_pc(after_nul);
-                cpu.flag_i = false;
+                cpu.flag_i = true;
                 cpu.interruptible = true;
                 return;
             }
@@ -370,7 +514,8 @@ impl Bus {
         self.draw_backtab_text(6, &year_line, 6); // Yellow
         self.draw_backtab_text(9, "PRESS ANY KEY", 3); // Tan
 
-        cpu.r[6] = 0x02F0;
+        self.system_ram[0x00F0] = 0x5000;
+        cpu.r[6] = 0x02F1;
         cpu.flag_i = true;
         cpu.set_pc(exec::TITLE_IDLE_LOOP);
         cpu.interruptible = true;
@@ -431,11 +576,22 @@ impl Bus {
                         for (i, &c) in hdr.color_stack.iter().enumerate() {
                             self.stic.write(0x28 + i as u16, u16::from(c), true);
                         }
-                        // Rewrite the return PC sitting on the R6 stack (pushed by INTRM before
-                        // R0..R5+flags) so $1014 returns straight into the game's MAIN!
+                        // Rewrite the return frame on the R6 stack so $1014 returns into the game's
+                        // MAIN with R5 = EXEC_MAIN_LOOP and EXEC_MAIN_LOOP pushed underneath, so
+                        // whether MAIN ends with `JR R5` or `PULR R7` it enters EXEC_MAIN_LOOP.
                         // Stack layout at $1026: [sp-8]=PC, [sp-7]=R0, [sp-6]=SW, [sp-5..sp-1]=R1..R5
-                        let pc_slot = cpu.r[6].wrapping_sub(8);
-                        self.write(pc_slot, start);
+                        let sp = cpu.r[6];
+                        self.write(sp.wrapping_sub(8), exec::EXEC_MAIN_LOOP);
+                        // Shift saved frame up 1 word (from top down so nothing is clobbered) so
+                        // EXEC_MAIN_LOOP sits beneath MAIN's return.
+                        for offset in 1..=7u16 {
+                            let v = self.read(sp.wrapping_sub(offset));
+                            self.write(sp.wrapping_sub(offset).wrapping_add(1), v);
+                        }
+                        self.write(sp.wrapping_sub(7), start);
+                        // Set saved R5 (now at sp) to EXEC_MAIN_LOOP.
+                        self.write(sp, exec::EXEC_MAIN_LOOP);
+                        cpu.r[6] = sp.wrapping_add(1);
                     }
                 }
             }
@@ -450,24 +606,73 @@ impl Bus {
         exec::return_r5(cpu);
     }
 
-    /// Minimal EXEC print-string helper (`$187B`): writes NUL-terminated ASCII at `R1` to BACKTAB
-    /// starting at `R4` with color bits in `R0`.
-    fn exec_print_string(&mut self, cpu: &mut Cp1610) {
-        let color = cpu.r[0];
+    /// Writes a NUL-terminated ASCII string at `R1` to BACKTAB starting at `R4` with attribute
+    /// word `R3` (`$1867`).
+    fn exec_print_string_ptr(&mut self, cpu: &mut Cp1610) {
+        let attr = cpu.r[3];
         let mut src = cpu.r[1];
         let mut dst = cpu.r[4];
-        for _ in 0..40 {
+        for _ in 0..80 {
             let ch = self.read(src) & 0x00FF;
             src = src.wrapping_add(1);
             if ch == 0 {
                 break;
             }
             let card = ch.saturating_sub(0x20).min(95);
-            self.write(dst, (card << 3) | (color & 0x1007));
+            self.write(dst, (card << 3) | (attr & !0x07F8));
             dst = dst.wrapping_add(1);
         }
         cpu.r[1] = src;
         cpu.r[4] = dst;
+    }
+
+    /// Writes an inline NUL-terminated ASCII string starting at `R5` to BACKTAB starting at `R4`
+    /// with attribute word `R3`, leaving `R5` pointing right after the NUL terminator (`$187B`).
+    fn exec_print_string_inline(&mut self, cpu: &mut Cp1610) {
+        let attr = cpu.r[3];
+        let mut src = cpu.r[5];
+        let mut dst = cpu.r[4];
+        for _ in 0..80 {
+            let ch = self.read(src) & 0x00FF;
+            src = src.wrapping_add(1);
+            if ch == 0 {
+                break;
+            }
+            let card = ch.saturating_sub(0x20).min(95);
+            self.write(dst, (card << 3) | (attr & !0x07F8));
+            dst = dst.wrapping_add(1);
+        }
+        cpu.r[5] = src;
+        cpu.r[4] = dst;
+    }
+
+    /// Prints unsigned integer `R0` as `R1` decimal digits (1..=5) at BACKTAB `R4` with attribute
+    /// word `R3`. If `zero_pad` is `false` (`$18C5`), leading zeros become spaces and `R4` stays
+    /// at the beginning of the field.
+    fn exec_print_number(&mut self, cpu: &mut Cp1610, zero_pad: bool) {
+        let val = cpu.r[0];
+        let digits = usize::from(cpu.r[1].clamp(1, 5));
+        let attr = cpu.r[3];
+        let start = cpu.r[4];
+        let mut buf = [0u16; 5];
+        let mut n = val;
+        for slot in buf.iter_mut().take(digits).rev() {
+            *slot = n % 10;
+            n /= 10;
+        }
+        let mut leading = !zero_pad;
+        for (i, &d) in buf.iter().take(digits).enumerate() {
+            let card = if leading && d == 0 && i + 1 < digits {
+                0u16 // space
+            } else {
+                leading = false;
+                16 + d // GROM '0' is card 16
+            };
+            self.write(start.wrapping_add(i as u16), (card << 3) | (attr & !0x07F8));
+        }
+        if zero_pad {
+            cpu.r[4] = start.wrapping_add(digits as u16);
+        }
     }
 }
 

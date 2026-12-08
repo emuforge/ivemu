@@ -16,4 +16,5 @@ workspace = true
 forge-state = { workspace = true }
 forge-ym2149 = { workspace = true }
 iv-cp1610 = { path = "../iv-cp1610" }
+sha1 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }

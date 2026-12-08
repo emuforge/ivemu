@@ -17,6 +17,7 @@ pub mod exec;
 pub mod grom;
 pub mod input;
 pub mod ivoice;
+pub mod lab;
 pub mod palette;
 pub mod stic;
 
@@ -178,6 +179,23 @@ impl Console {
     #[must_use]
     pub fn framebuffer(&self) -> &[u8] {
         self.bus.stic.framebuffer()
+    }
+
+    /// Returns the most recently rendered `RGB8` picture (`WIDTH * HEIGHT * 3` bytes), for the lab.
+    #[must_use]
+    pub fn picture_rgb(&self) -> Vec<u8> {
+        let fb = self.bus.stic.framebuffer();
+        let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+        for px in fb.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        rgb
+    }
+
+    /// Nominal video frame rate in Hz for the active region.
+    #[must_use]
+    pub fn frame_rate(&self) -> f64 {
+        self.bus.stic.region.cpu_hz() / f64::from(self.bus.stic.region.cycles_per_frame())
     }
 
     /// Returns the stereo `i16` audio samples produced during the most recent frame (`AUDIO_RATE` Hz).

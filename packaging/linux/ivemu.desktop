@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ivemu
+Comment=Intellivision emulator
+Exec=ivemu %f
+Icon=ivemu
+Terminal=false
+Categories=Game;Emulator;

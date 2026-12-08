@@ -1,0 +1,25 @@
+[package]
+name = "ivemu-dev"
+description = "Runs ivemu's core without a window, for developers and EXEC diagnostics."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# For developers only, off by default and in no published build: `--firmware` loads a dump of the
+# developer's own EXEC ROM in place of our built-in replacement for boundary watching via
+# `forge-firmware` (docs/development.md; harness guides/firmware.md).
+firmware = ["dep:forge-firmware"]
+
+[dependencies]
+forge-firmware = { workspace = true, optional = true }
+forge-state = { workspace = true }
+iv-cp1610 = { path = "../../crates/iv-cp1610" }
+ivemu-core = { path = "../../crates/ivemu-core" }
