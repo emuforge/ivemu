@@ -304,11 +304,17 @@ fn geometric_card(card: u8) -> [u8; 8] {
         157 => [0x66, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C, 0x18, 0x00], // heart
         158 => [0x18, 0x3C, 0x7E, 0xFF, 0x7E, 0x3C, 0x18, 0x00], // diamond
         159 => [0xF0; 8], // left half-block (used by shoreline/border tiles)
-        // 165: left half-block; 204: top 1-px floor line; 205: mid-row horizontal divider line;
-        // 209: bottom half-block (used by BurgerTime & Lock 'N' Chase `$5008` GRAM scripts).
+        // 165: left half-block; 192: 1-px left-edge vertical line (sits at x=80 in col 10 for
+        // centered playfield beams); 201/202: symmetric 2-px horizontal accent bars (used by
+        // Beamrider hangar doors); 204/205/207: top/mid/bottom 1-px horizontal lines; 209: bottom
+        // half-block (used by BurgerTime, Lock 'N' Chase, and Beamrider).
         165 => [0xF0; 8],
+        192 => [0x80; 8],
+        201 => [0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00],
+        202 => [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00],
         204 => [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         205 => [0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00],
+        207 => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF],
         209 => [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
         // 160..=212: box-drawing / half-quadrant / line permutations (clean deterministic shapes)
         160..=212 => {
@@ -361,6 +367,22 @@ mod tests {
         assert_eq!(grom.len(), 2048);
         assert_eq!(&grom[0..8], &[0; 8], "card 0 is space");
         assert_eq!(&grom[95 * 8..96 * 8], &[0xFF; 8], "card 95 is solid block");
+        assert_eq!(&grom[192 * 8..193 * 8], &[0x80; 8], "card 192 is 1-px left vertical line");
+        assert_eq!(
+            &grom[201 * 8..202 * 8],
+            &[0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00],
+            "card 201 is upper 2-px horizontal bar"
+        );
+        assert_eq!(
+            &grom[202 * 8..203 * 8],
+            &[0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00],
+            "card 202 is lower 2-px horizontal bar"
+        );
+        assert_eq!(
+            &grom[207 * 8..208 * 8],
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF],
+            "card 207 is bottom 1-px horizontal line"
+        );
         assert_ne!(&grom[33 * 8..34 * 8], &[0; 8], "card 33 is 'A'");
     }
 }

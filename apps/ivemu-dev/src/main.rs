@@ -275,6 +275,23 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         console.bus.stic.display_enabled,
         distinct_colors(console.framebuffer())
     );
+    if args.iter().any(|a| a == "--backtab") {
+        println!("BACKTAB (20x12, G=GROM card, R=GRAM card):");
+        for row in 0..12usize {
+            print!("  r{row:02}:");
+            for col in 0..20usize {
+                let w = console.bus.system_ram[row * 20 + col];
+                if (w & 0x0800) != 0 {
+                    let card = (w >> 3) & 0x3F;
+                    print!(" R{card:02}");
+                } else {
+                    let card = (w >> 3) & 0xFF;
+                    print!(" {card:3}");
+                }
+            }
+            println!();
+        }
+    }
     if !console.bus.exec_state.unhandled_calls.is_empty() {
         println!("Unhandled EXEC calls:");
         for &(a, c) in &console.bus.exec_state.unhandled_calls {
