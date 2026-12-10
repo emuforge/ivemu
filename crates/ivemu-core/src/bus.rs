@@ -248,6 +248,7 @@ impl Bus {
                 | 0x1A5E
                 | 0x1A61
                 | 0x1A62
+                | 0x1A71
                 | 0x1A76
                 | 0x1A83
                 | 0x1AAD
@@ -1464,8 +1465,8 @@ impl Bus {
             }
             // $1A61 / $1A62: Blocking EXEC sleep via slot 0 (`$1A61`: inline `[R5++]` ticks;
             // `$1A62`: `R0` ticks), storing resume PC in `$0143/$0144`, enabling interrupts, and
-            // yielding to `EXEC_MAIN_LOOP`. Boundary-verified against Armor Battle, Treasure of
-            // Tarmin, MLB, and Memory Fun.
+            // returning to EXEC's dispatcher via `PULR R7` (symmetric with `$1A71`'s `PSHR R5`).
+            // Boundary-verified against Armor Battle, Treasure of Tarmin, MLB, and Memory Fun.
             0x1A61 | 0x1A62 => {
                 let (delay, resume_pc) = if pc == 0x1A61 {
                     let d = (self.read(cpu.r[5]) & 0x00FF) as u8;
@@ -1478,9 +1479,32 @@ impl Bus {
                 self.scratch_ram[0x43] = (resume_pc & 0x00FF) as u8;
                 self.scratch_ram[0x44] = (resume_pc >> 8) as u8;
                 cpu.flag_i = true;
-                cpu.set_pc(exec::EXEC_MAIN_LOOP);
+                if cpu.r[6] > 0x02F1 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(exec::EXEC_MAIN_LOOP);
+                }
                 cpu.interruptible = true;
                 Some(80)
+            }
+            // $1A71: Indirect slot-0 process trampoline: pushes `R5` onto the stack and jumps to
+            // the bidecle target stored at `$0143/$0144` (so callbacks or resumed `$1A61`/`$1A62`
+            // routines return cleanly via `PULR R7` without needing `PSHR R5` at entry). Proven by
+            // Q*bert (`$5F28` periodic slot 0), TRON Solar Sailer, Yogi's Frustration, Armor Battle.
+            0x1A71 => {
+                let target =
+                    u16::from(self.scratch_ram[0x43]) | (u16::from(self.scratch_ram[0x44]) << 8);
+                if target >= 0x4800 && self.cartridge.is_mapped(target) {
+                    self.write(cpu.r[6], cpu.r[5]);
+                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    cpu.set_pc(target);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
+                Some(40)
             }
             // $1A76: Set sound priority `$0146 = R3 & $FF`, returning via `JR R4`.
             // Boundary-verified against Donkey Kong Junior and Popeye.
@@ -2175,21 +2199,29 @@ impl Bus {
             if (status & 0x80) != 0 {
                 continue;
             }
-            // Slot 0 also serves `$1A5E`/`$1A61`/`$1A62` one-shot timers via `$0143/$0144`.
-            let is_oneshot = k == 0 && (cb == 0x1A71 || cb == 0);
-            if cb == 0 && !is_oneshot {
+            // Slot 0 (or any `$1A71` entry) dispatches indirectly through `$0143/$0144`.
+            // Reloading `reload_lo`/`reload_hi_status` from the ROM `$5002` table handles both
+            // one-shot `$1A71` entries (`word 3 = $80`, used by `$1A5E`/`$1A61`/`$1A62`) and
+            // periodic `$1A71` entries (`word 3 = $00`, used by Q*bert's `$5F28` tick loop).
+            let is_indirect = cb == 0x1A71 || (k == 0 && cb == 0);
+            if cb == 0 && !is_indirect {
                 continue;
             }
             let cnt = u16::from(self.scratch_ram[0x25 + k * 2]) | (u16::from(status & 0x7F) << 8);
             let next = cnt.saturating_sub(1);
             if next == 0 {
-                if is_oneshot {
-                    self.scratch_ram[0x25] = 1;
-                    self.scratch_ram[0x26] |= 0x80;
+                if is_indirect {
+                    if cb == 0x1A71 {
+                        self.scratch_ram[0x25 + k * 2] = (reload_lo & 0xFF) as u8;
+                        self.scratch_ram[0x26 + k * 2] = (reload_hi_status & 0xFF) as u8;
+                    } else {
+                        self.scratch_ram[0x25] = 1;
+                        self.scratch_ram[0x26] |= 0x80;
+                    }
                     let target = u16::from(self.scratch_ram[0x43])
                         | (u16::from(self.scratch_ram[0x44]) << 8);
                     if target >= 0x4800 && self.cartridge.is_mapped(target) {
-                        due[due_len] = target;
+                        due[due_len] = 0x1A71;
                         due_len += 1;
                     }
                 } else {

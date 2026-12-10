@@ -1117,4 +1117,67 @@ mod tests {
         assert_eq!(c.bus.system_ram[b + 6], 0);
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
     }
+
+    #[test]
+    fn exec_1a71_trampoline_supports_periodic_slot0_and_balanced_pulr_r7() {
+        let mut words = vec![0u16; 4096];
+        // $5002 process table at $501C: slot 0 = $1A71, word2 = 1, word3 = $00 (periodic!).
+        words[0x0002] = 0x1C;
+        words[0x0003] = 0x50;
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+
+        words[0x001C] = 0x71;
+        words[0x001D] = 0x1A;
+        words[0x001E] = 1;
+        words[0x001F] = 0x00;
+        words[0x0020] = 0;
+        words[0x0021] = 0;
+
+        // $5040 MAIN: store $5050 into $0143/$0144 and return via JR R5.
+        words[0x0040] = 0x0001; // SDBD
+        words[0x0041] = 0x02B8; // MVII #$5050, R0
+        words[0x0042] = 0x0050;
+        words[0x0043] = 0x0050;
+        words[0x0044] = 0x0240; // MVO R0, $0143
+        words[0x0045] = 0x0143;
+        words[0x0046] = 0x0040; // SWAP R0
+        words[0x0047] = 0x0240; // MVO R0, $0144
+        words[0x0048] = 0x0144;
+        words[0x0049] = 0x00AF; // JR R5
+
+        // $5050 indirect tick callback (NO PSHR R5 at entry, returns via PULR R7 like Q*bert).
+        words[0x0050] = 0x0280; // MVI $0166, R0
+        words[0x0051] = 0x0166;
+        words[0x0052] = 0x0008; // INCR R0
+        words[0x0053] = 0x0240; // MVO R0, $0166
+        words[0x0054] = 0x0166;
+        words[0x0055] = 0x02B7; // PULR R7
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        let mut press = Input::default();
+        press.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { press } else { Input::default() });
+        }
+        for _ in 0..30 {
+            c.run_frame(Input::default());
+        }
+        assert!(
+            c.bus.scratch_ram[0x66] >= 8,
+            "periodic $1A71 slot 0 must fire every 20 Hz tick (got {})",
+            c.bus.scratch_ram[0x66]
+        );
+        assert_eq!(c.bus.scratch_ram[0x26], 0x00, "word3=$00 slot 0 must stay active");
+        assert!(
+            (0x02F1..=0x02F3).contains(&c.cpu.sp()),
+            "stack must remain balanced across PULR R7 exits (SP=${:04X})",
+            c.cpu.sp()
+        );
+    }
 }

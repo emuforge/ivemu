@@ -267,7 +267,7 @@ at entry and return without reading, disassembling, or copying any ROM bytes.
 | `$198D`, `$1992` | Convert between EXEC object index `0..7` (`R0`) and record base `$031D + idx*8` (`R1`) |
 | `$19A1`, `$19A3`, `$19A8`, `$19AD` | Homing velocity calculation (`isqrt` + signed half-divisor rounded division), step countdown `[+6]`, target `[+7]`, speed `$013B+idx` |
 | `$1A2F` | 16-direction compass angle from signed `(R0, R1)` using `1/4` and `3/4` slope thresholds (`(0, 0) -> 1`) |
-| `$1A5E`, `$1A61`, `$1A62` | Slot-0 one-shot timer (`$1A5E`) and blocking EXEC sleep (`$1A61` inline / `$1A62` `R0`) via `$0143/$0144` |
+| `$1A5E`, `$1A61`, `$1A62`, `$1A71` | Slot-0 timer (`$1A5E`), blocking EXEC sleep (`$1A61` inline / `$1A62` `R0`, returning via `PULR R7`), and `$1A71` indirect trampoline (`PSHR R5` then jump to `[$0143/$0144]`, supporting both `word 3 = $80` one-shots and `word 3 = $00` periodic ticks) |
 | `$1A76` | Set sound priority `$0146 = R3 & $FF`, returning via `JR R4` |
 | `$1A83` | Silence PSG `$01F0` to `$01FD` (mixer `$38`) without clearing `$0146`/`$0149`/`$014A` (`R4 = $01FE`, `R5 = 0`) |
 | `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and music/SFX sequencer update (`exec_sound.rs`) |
