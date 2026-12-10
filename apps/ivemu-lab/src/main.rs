@@ -90,22 +90,28 @@ struct Console {
 }
 
 /// Maps lab probe buttons onto Intellivision hand controller inputs:
-/// - `start`: Keypad Enter (starts many games past menus/prompts)
+/// - `start`: Keypad `1` (selects 1-player / speed 1 on Mattel and licensed setup screens)
 /// - `yes`: Top side action button (advances EXEC title screen & fires in-game)
-/// - `no`: Keypad `1` (selects 1-player / game mode 1)
+/// - `no`: Keypad Enter (confirms prompts that expect `1` followed by Enter)
 /// - `up`/`down`/`left`/`right`: 8-way control disc on Player 1 (and Player 2 when idle)
+///
+/// On Intellivision hardware, keypad keys share the 8-bit switch matrix with the disc and side
+/// buttons, so pressing a keypad key suppresses simultaneous disc/action lines to keep the port
+/// code valid.
 fn held(buttons: Buttons) -> Input {
     let Buttons { start, yes, no, right, left, up, down } = buttons;
-    let disc = Disc::from_dpad(up, down, left, right);
     let mut keypad = 0u16;
     if start {
+        keypad |= 1 << 0; // Key 1
+    } else if no {
         keypad |= 1 << 11; // Enter
     }
-    if no {
-        keypad |= 1 << 0; // Key 1
-    }
-    let ctrl =
-        Controller { disc, action_top: yes, action_left: false, action_right: false, keypad };
+    let (disc, action_top) = if keypad != 0 {
+        (Disc::Neutral, false)
+    } else {
+        (Disc::from_dpad(up, down, left, right), yes)
+    };
+    let ctrl = Controller { disc, action_top, action_left: false, action_right: false, keypad };
     Input { left: ctrl, right: ctrl }
 }
 
