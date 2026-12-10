@@ -1061,10 +1061,11 @@ mod tests {
         words[0x0063] = 0x0165;
         words[0x0064] = 0x00AF; // JR R5
 
-        // $5100 EXEC object descriptor: completion callback $5050 at desc+2, 1 frame, pic 0,
-        // 1 collision rule (2 words) at desc+6 matching target MOB 1 (`(0 << 1) | 1`) -> $5060.
-        words[0x0100] = 0x0300;
-        words[0x0101] = 0x0000;
+        // $5100 EXEC object descriptor: border callback $5070 at desc+0, completion callback $5050
+        // at desc+2, 1 frame, pic 0, 1 collision rule (2 words) at desc+6 matching target MOB 1
+        // (`(0 << 1) | 1`) -> $5060.
+        words[0x0100] = 0x0070;
+        words[0x0101] = 0x0050;
         words[0x0102] = 0x0050;
         words[0x0103] = 0x0050;
         words[0x0104] = 0x0001;
@@ -1072,6 +1073,13 @@ mod tests {
         words[0x0106] = 0x0002; // 2 words = 1 rule
         words[0x0107] = 0x0060; // low byte of $5060, high bits = 0
         words[0x0108] = 0x0150; // high byte of $5060, high bits = 1 -> target_bit = 1
+
+        // $5070 border collision callback: store R0 into $0167, R3 (9) into $0168, return JR R5.
+        words[0x0070] = 0x0240; // MVO R0, $0167
+        words[0x0071] = 0x0167;
+        words[0x0072] = 0x0243; // MVO R3, $0168
+        words[0x0073] = 0x0168;
+        words[0x0074] = 0x00AF; // JR R5
 
         // Solid 16-row sprite bitmap at $5200.
         for i in 0..16 {
@@ -1103,19 +1111,75 @@ mod tests {
         assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
         assert_eq!(c.bus.system_ram[b + 5], 0x8200);
 
-        // Simulate STIC collision latch on MOB 6 hitting MOB 1 (bit 1).
-        c.bus.stic.regs[0x18 + 6] = 1 << 1;
+        // Simulate STIC collision latch on MOB 6 hitting MOB 1 (bit 1) AND border (bit 9).
+        c.bus.stic.regs[0x18 + 6] = (1 << 1) | 0x0200;
 
         for _ in 0..10 {
             c.run_frame(Input::default());
         }
-        // Both collision callback ($5060) and timer completion callback ($5050) must have fired.
+        // MOB collision ($5060), border collision ($5070), and timer completion ($5050) must fire.
         assert_eq!(c.bus.scratch_ram[0x64], 6);
         assert_eq!(c.bus.scratch_ram[0x65], 1);
+        assert_eq!(c.bus.scratch_ram[0x67], 6);
+        assert_eq!(c.bus.scratch_ram[0x68], 9);
         assert_eq!(c.bus.scratch_ram[0x62], 6);
         assert_eq!(c.bus.scratch_ram[0x63], 0x4D); // low byte of $034D
         assert_eq!(c.bus.system_ram[b + 6], 0);
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
+    }
+
+    #[test]
+    fn exec_disc_release_dispatches_slot0_with_ffff() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+
+        // $5020: $035D input table with disc callback $5050 at slot 0.
+        words[0x0020] = 0x50;
+        words[0x0021] = 0x50;
+
+        // $5040 MAIN: set $035D = $5020, return via JR R5.
+        words[0x0040] = 0x0001; // SDBD
+        words[0x0041] = 0x02B8; // MVII #$5020, R0
+        words[0x0042] = 0x0020;
+        words[0x0043] = 0x0050;
+        words[0x0044] = 0x0240; // MVO R0, $035D
+        words[0x0045] = 0x035D;
+        words[0x0046] = 0x00AF; // JR R5
+
+        // $5050 disc callback: store R0 low byte in $0169, high byte in $016A, return JR R5.
+        words[0x0050] = 0x0240; // MVO R0, $0169
+        words[0x0051] = 0x0169;
+        words[0x0052] = 0x0040; // SWAP R0
+        words[0x0053] = 0x0240; // MVO R0, $016A
+        words[0x0054] = 0x016A;
+        words[0x0055] = 0x00AF; // JR R5
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        let mut act = Input::default();
+        act.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { act } else { Input::default() });
+        }
+        // Press Disc::Sw (exec_dir = 10), then release to Neutral.
+        let mut sw = Input::default();
+        sw.left.disc = Disc::Sw;
+        for _ in 0..4 {
+            c.run_frame(sw);
+        }
+        assert_eq!(c.bus.scratch_ram[0x69], 10);
+        assert_eq!(c.bus.scratch_ram[0x6A], 0);
+
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x69], 0xFF);
+        assert_eq!(c.bus.scratch_ram[0x6A], 0xFF);
     }
 
     #[test]

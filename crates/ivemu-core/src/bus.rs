@@ -404,6 +404,8 @@ impl Bus {
                     cpu.r[0] = arg_r0;
                     cpu.r[1] = player;
                     cpu.r[2] = player;
+                    cpu.flag_s = (arg_r0 & 0x8000) != 0;
+                    cpu.flag_z = arg_r0 == 0;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -440,6 +442,8 @@ impl Bus {
                     cpu.r[0] = arg_r0;
                     cpu.r[1] = player;
                     cpu.r[2] = player;
+                    cpu.flag_s = (arg_r0 & 0x8000) != 0;
+                    cpu.flag_z = arg_r0 == 0;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -2056,10 +2060,29 @@ impl Bus {
                     return Some((cb, dir, player));
                 }
             }
-        } else if release_edge && self.system_ram[..240].iter().all(|&w| w == 0) {
-            let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
-            if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
-                return Some((cb2, 11, 0));
+        } else if release_edge {
+            // Disc release (neutral): notify `$035D` slot 0 with `R0 = $FFFF` (-1) so games such
+            // as Q*bert clear their held-direction state instead of continuing to move after a tap.
+            let left_disc_rel = (single.is_none() || single.is_some_and(|(p, _)| p == 0))
+                && left == 0xFF
+                && (!prev_left & 0xE0) == 0
+                && (!prev_left & 0x1F) != 0;
+            let right_disc_rel = (single.is_none() || single.is_some_and(|(p, _)| p == 1))
+                && right == 0xFF
+                && (!prev_right & 0xE0) == 0
+                && (!prev_right & 0x1F) != 0;
+            if left_disc_rel || right_disc_rel {
+                let player = if left_disc_rel { 0u16 } else { 1u16 };
+                let cb = exec::read_bidecle(|a| self.read(a), table);
+                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                    return Some((cb, 0xFFFF, player));
+                }
+            }
+            if self.system_ram[..240].iter().all(|&w| w == 0) {
+                let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                    return Some((cb2, 11, 0));
+                }
             }
         }
         None
@@ -2431,11 +2454,24 @@ impl Bus {
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
 
-                // Dispatch EXEC descriptor collision callbacks (`desc + 6` rule table) from
-                // STIC hardware collision latches (`$0018..=$001F`), then clear the latch.
+                // Dispatch EXEC descriptor collision callbacks (`desc + 0` border collision on STIC
+                // bit 9 and `desc + 6` MOB-to-MOB rule table) from STIC hardware collision latches
+                // (`$0018..=$001F`), then clear the latch.
                 if !via_bus && use_exec_gram && x != 0 {
                     let coll = self.stic.regs[0x18 + m] & 0x03FF;
                     if coll != 0 {
+                        if (coll & 0x0200) != 0 {
+                            let bcb = exec::read_bidecle(|a| self.read(a), desc);
+                            if bcb >= 0x4800 && self.cartridge.is_mapped(bcb) {
+                                self.exec_state.push_pending_obj_cb((
+                                    bcb,
+                                    m as u16,
+                                    0x031D + (m as u16) * 8,
+                                    0,
+                                    9,
+                                ));
+                            }
+                        }
                         let rule_words = self.read(desc.wrapping_add(6));
                         if rule_words > 0 && rule_words <= 32 && rule_words.is_multiple_of(2) {
                             let pairs = usize::from(rule_words / 2);

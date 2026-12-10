@@ -89,7 +89,7 @@ fn script_input(frame: usize) -> Input {
 
 /// Parses a comma-separated input script `start-end:tok+tok,...` for frame `frame`.
 /// Tokens: `n,s,e,w,ne,nw,se,sw,act,actl,actr,enter,clear,k0..k9`.
-fn parse_script_input(spec: &str, frame: usize) -> Input {
+pub(crate) fn parse_script_input(spec: &str, frame: usize) -> Input {
     let mut left = Controller::default();
     for segment in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let Some((range, actions)) = segment.split_once(':') else { continue };

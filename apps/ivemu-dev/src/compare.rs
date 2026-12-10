@@ -1331,6 +1331,7 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut psg_trace = false;
     let mut gram_diff = false;
     let mut mob_diff = false;
+    let mut script_spec: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1370,6 +1371,10 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             }
             "--mob-diff" => {
                 mob_diff = true;
+            }
+            "--script" => {
+                i += 1;
+                script_spec = args.get(i).cloned();
             }
             other if !other.starts_with('-') && rom_path.is_none() => {
                 rom_path = Some(PathBuf::from(other));
@@ -1449,7 +1454,11 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut prev_ours_ptr = 0u16;
 
     for f in 0..frames {
-        let inp = sweep_input(f);
+        let inp = if let Some(ref spec) = script_spec {
+            crate::parse_script_input(spec, f)
+        } else {
+            sweep_input(f)
+        };
         real.run_frame_stepped(inp, &mut |cpu, bus| {
             let pc = cpu.pc();
             if (0x1000..=0x1FFF).contains(&pc)
