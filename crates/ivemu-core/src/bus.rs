@@ -121,19 +121,26 @@ impl Bus {
     }
 
     /// Switches back to our built-in open-source EXEC replacement (for `forge-firmware`
+    /// Resolves the active cartridge header base address (`$5000` by default) from EXEC's `$02F0`
+    /// pointer (which holds `hdr_base + $14`, pointing to the 8-word MOB GRAM offset table, or
+    /// directly `hdr_base` if a caller wrote a 4K-aligned header address).
+    fn exec_header_base(&self) -> u16 {
+        let ptr = self.system_ram[0x00F0];
+        if ptr >= 0x4814 && self.cartridge.is_mapped(ptr.wrapping_sub(0x14)) {
+            ptr.wrapping_sub(0x14)
+        } else if ptr >= 0x4800 && (ptr & 0x0FFF) == 0 && self.cartridge.is_mapped(ptr) {
+            ptr
+        } else {
+            0x5000
+        }
+    }
+
     /// `Watched::use_ours`), parsing the active cartridge header so built-in EXEC traps see the
     /// same header and RNG state as the running console.
     pub fn install_builtin_exec(&mut self) {
         self.exec_rom = exec::build_exec_rom();
         self.builtin_exec = true;
-        // Real EXEC uses `$02F0` as the bottom of the stack; standard cartridge headers start at
-        // `$5000` (or another 4K-aligned address if explicitly stored at `$02F0` and mapped).
-        let b = self.system_ram[0x00F0];
-        let hdr_base = if b >= 0x4800 && (b & 0x0FFF) == 0 && self.cartridge.is_mapped(b) {
-            b
-        } else {
-            0x5000
-        };
+        let hdr_base = self.exec_header_base();
         self.exec_state.header = exec::parse_header_at(|a| self.peek(a), hdr_base);
         self.exec_state.phase = ExecPhase::RunningGame;
         if self.system_ram[0x015E] != 0 {
@@ -168,15 +175,20 @@ impl Bus {
                 | 0x1041
                 | 0x106C
                 | 0x108F
+                | 0x10BE
                 | 0x1126
                 | 0x1127
+                | 0x1130
                 | 0x114E
                 | 0x1150
                 | 0x1154
+                | 0x11E6
                 | 0x11FA
                 | 0x141C
                 | 0x1477
                 | 0x14F1
+                | 0x14F2
+                | 0x1523
                 | 0x152F
                 | 0x1607
                 | 0x160A
@@ -193,10 +205,13 @@ impl Bus {
                 | 0x16B2
                 | 0x16B4
                 | 0x16CF
+                | 0x16D0
                 | 0x16D5
+                | 0x16D6
                 | 0x16DB
                 | 0x16E6
                 | 0x16F7
+                | 0x170F
                 | 0x1730
                 | 0x1731
                 | 0x1738
@@ -223,10 +238,13 @@ impl Bus {
                 | 0x17D5
                 | 0x17FE
                 | 0x181E
+                | 0x181F
                 | 0x1831
                 | 0x1838
+                | 0x1839
                 | 0x1844
                 | 0x1867
+                | 0x1868
                 | 0x186C
                 | 0x1871
                 | 0x187B
@@ -243,7 +261,11 @@ impl Bus {
                 | 0x19A1
                 | 0x19A3
                 | 0x19A8
+                | 0x19A9
                 | 0x19AD
+                | 0x19AE
+                | 0x19B9
+                | 0x19BB
                 | 0x1A2F
                 | 0x1A5E
                 | 0x1A61
@@ -251,6 +273,7 @@ impl Bus {
                 | 0x1A71
                 | 0x1A76
                 | 0x1A83
+                | 0x1AA5
                 | 0x1AAD
                 | 0x1ABD
                 | 0x1AF4
@@ -260,6 +283,7 @@ impl Bus {
                 | 0x1BBB
                 | 0x1BBE
                 | 0x1BBF
+                | 0x1BC2
                 | 0x1DDB
                 | 0x1DDC
                 | 0x1DDF
@@ -268,6 +292,7 @@ impl Bus {
                 | 0x1E23
                 | 0x1EB4
                 | 0x1EBD
+                | 0x1EBE
                 | 0x1EC4
                 | 0x1ED5
                 | 0x1F1B
@@ -367,9 +392,25 @@ impl Bus {
             }
             // $1041: Re-enter EXEC header boot using the header pointer currently stored in $02F0
             // (used by multi-header cartridges such as Bump 'n' Jump and Demo carts).
+            // $1041: Re-boot cartridge using the secondary header whose `$5014..=$501B` MOB GRAM
+            // table pointer is in `R0` (or `$02F0`), so `hdr_base = ptr - $14`. Proven by Bump 'n'
+            // Jump (`$54AC` -> `$5498`), Rocky & Bullwinkle (`$56D0` -> `$56BC`), Factor Fun, and
+            // Math Master.
             0x1041 => {
-                let base = self.system_ram[0x00F0];
-                let hdr_base = if base >= 0x4800 { base } else { 0x5000 };
+                let ptr = if cpu.r[0] >= 0x4814 && self.cartridge.is_mapped(cpu.r[0]) {
+                    cpu.r[0]
+                } else {
+                    self.system_ram[0x00F0]
+                };
+                let hdr_base = if ptr >= 0x4814 && self.cartridge.is_mapped(ptr.wrapping_sub(0x14))
+                {
+                    ptr.wrapping_sub(0x14)
+                } else if ptr >= 0x4800 && self.cartridge.is_mapped(ptr) {
+                    ptr
+                } else {
+                    0x5000
+                };
+                self.system_ram[0x00F0] = hdr_base.wrapping_add(0x14);
                 self.exec_boot_header(cpu, hdr_base);
                 Some(200)
             }
@@ -492,14 +533,41 @@ impl Bus {
                 Some(12)
             }
             // $1126: EXEC VBlank routine (VBL) called directly (`R5 = $1014`).
+            // $10BE: Initialize STIC display mode, border extension, color stack, and border color
+            // from cartridge header `$500D..=$5013`, set `$0102 = 3`, and return via `PULR R7`.
+            // Boundary-verified against Super NFL Football.
+            0x10BE => {
+                let hdr_base = self.exec_header_base();
+                let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
+                self.stic.write(0x32, hdr.border_ctrl & 0x03, true);
+                if hdr.display_mode != 0 {
+                    let _ = self.stic.read(0x21, true);
+                } else {
+                    self.stic.write(0x21, 0, true);
+                }
+                for (i, &c) in hdr.color_stack.iter().enumerate() {
+                    self.stic.write(0x28 + i as u16, u16::from(c), true);
+                }
+                self.stic.write(0x2C, u16::from(hdr.border_color), true);
+                self.scratch_ram[0x02] = 0x03;
+                cpu.r[0] = 3;
+                cpu.r[1] = 0;
+                cpu.r[4] = hdr_base.wrapping_add(0x14);
+                cpu.r[5] = 0x002D;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(200)
+            }
             0x1126 => {
                 self.exec_default_isr(cpu, false);
                 Some(250)
             }
-            // $1127 / $114E / $1150: Tail-jump entries into EXEC VBL (`J $1127` / `J $1150`, after
-            // a custom ISR already executed `PSHR R5` at entry; returns via `PULR R7`). Proven by
-            // Frogger (`$5A24` -> `$1127`, `$5ED8` -> `$1150`), Carnival, Kool-Aid Man, B-17 Bomber.
-            0x1127 | 0x114E | 0x1150 => {
+            // $1127 / $1130 / $114E / $1150: Tail-jump entries into EXEC VBL (`J $1127` / `J $1150`,
+            // after a custom ISR already executed `PSHR R5` at entry; returns via `PULR R7`). Proven
+            // by Frogger (`$5A24` -> `$1127`, `$5ED8` -> `$1150`), Carnival, Kool-Aid Man, B-17
+            // Bomber, and Super NFL Football (`$1130`).
+            0x1127 | 0x1130 | 0x114E | 0x1150 => {
                 self.exec_default_isr(cpu, true);
                 Some(250)
             }
@@ -522,6 +590,30 @@ impl Bus {
                 cpu.set_pc(ret_pc);
                 cpu.interruptible = true;
                 Some(200)
+            }
+            // $11E6: Copy 8 bytes/words from `[R4++]` to `[R5++]` (1 GRAM card), returning `R1 =
+            // $FFFF`, `R4 += 8`, `R5 += 8` via `PULR R7`. Boundary-verified against Thunder Castle.
+            0x11E6 => {
+                let mut src = cpu.r[4];
+                let mut dst = cpu.r[5];
+                let mut last = cpu.r[0];
+                for _ in 0..8 {
+                    let w = self.read(src);
+                    self.write(dst, w);
+                    last = w;
+                    src = src.wrapping_add(1);
+                    dst = dst.wrapping_add(1);
+                }
+                cpu.r[0] = last;
+                cpu.r[1] = 0xFFFF;
+                cpu.r[4] = src;
+                cpu.r[5] = dst;
+                cpu.flag_s = true;
+                cpu.flag_z = false;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(128)
             }
             // $11FA / $17D5: EXEC per-frame STIC/MOB & engine tick called from custom loops
             // (proven by Armor Battle, Loco-Motion, Motocross, Mind Strike).
@@ -552,16 +644,22 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(42)
             }
-            // $14F1: EXEC hand-controller scanner, debounce (`$011F`/`$0120`, `$0123`/`$0124`),
-            // and synchronous `$035D` callback dispatch called from custom game loops. Decrements
-            // `$011D` inactivity counter. Boundary-verified against Astrosmash, Armor Battle,
-            // Blockade Runner, and Mission X.
-            0x14F1 => {
+            // $14F1 / $14F2 / $1523: EXEC hand-controller scanner, debounce (`$011F`/`$0120`,
+            // `$0123`/`$0124`), and synchronous `$035D` callback dispatch. `$14F1` returns via
+            // `JR R5`; `$14F2` (Star Strike) and `$1523` (SNAFU) are `PULR R7` siblings (and `$1523`
+            // does not decrement `$011D`). Boundary-verified against Astrosmash, Armor Battle,
+            // Blockade Runner, Mission X, Star Strike, and SNAFU.
+            0x14F1 | 0x14F2 | 0x1523 => {
                 let ret_pc = cpu.r[5];
-                self.scratch_ram[0x1D] = self.scratch_ram[0x1D].wrapping_sub(1);
+                let pop_ret = pc != 0x14F1;
+                if pc != 0x1523 {
+                    self.scratch_ram[0x1D] = self.scratch_ram[0x1D].wrapping_sub(1);
+                }
                 if let Some((cb, arg_r0, player)) = self.scan_exec_input(None) {
-                    self.write(cpu.r[6], ret_pc);
-                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    if !pop_ret {
+                        self.write(cpu.r[6], ret_pc);
+                        cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    }
                     cpu.r[0] = arg_r0;
                     cpu.r[1] = 0x011F + player;
                     cpu.r[2] = player;
@@ -573,7 +671,12 @@ impl Bus {
                     cpu.r[2] = 0x0040;
                     cpu.r[3] = 0;
                     cpu.r[4] = 0;
-                    cpu.set_pc(ret_pc);
+                    if pop_ret {
+                        cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                        cpu.r[7] = self.read(cpu.r[6]);
+                    } else {
+                        cpu.set_pc(ret_pc);
+                    }
                     cpu.interruptible = true;
                 }
                 Some(96)
@@ -791,18 +894,32 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(96)
             }
-            // $16CF: Set bit `(R0 & 7)` in EXEC object active/collision bitmask `$011A`.
-            // Boundary-verified against Armor Battle, Biplanes, and Bump 'n' Jump.
-            0x16CF => {
+            // $16CF / $16D0: Set bit `(R0 & 7)` in EXEC object active/collision bitmask `$011A`.
+            // `$16CF` returns via `JR R5`; `$16D0` skips `PSHR R5` and returns via `PULR R7`.
+            // Boundary-verified against Armor Battle, Biplanes, Bump 'n' Jump, and Royal Dealer.
+            0x16CF | 0x16D0 => {
                 self.scratch_ram[0x1A] |= 1u8 << (cpu.r[0] & 7);
-                exec::return_r5(cpu);
+                if pc == 0x16D0 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(36)
             }
-            // $16D5: Clear bit `(R0 & 7)` in EXEC object active/collision bitmask `$011A`.
-            // Boundary-verified against Biplanes, Deadly Dogs, and Memory Fun.
-            0x16D5 => {
+            // $16D5 / $16D6: Clear bit `(R0 & 7)` in EXEC object active/collision bitmask `$011A`.
+            // `$16D5` returns via `JR R5`; `$16D6` skips `PSHR R5` and returns via `PULR R7`.
+            // Boundary-verified against Biplanes, Deadly Dogs, Memory Fun, and Royal Dealer.
+            0x16D5 | 0x16D6 => {
                 self.scratch_ram[0x1A] &= !(1u8 << (cpu.r[0] & 7));
-                exec::return_r5(cpu);
+                if pc == 0x16D6 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(36)
             }
             // $16DB: Clear bit `(R0 & 15)` in memory word whose address is inline at `[R5++]`,
@@ -844,10 +961,36 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(48)
             }
+            // $170F: Test whether EXEC MOB at `R1` is within tolerance `R4 = (tol_x<<8 | tol_y)` of
+            // EXEC MOB index `R3 & 7`, setting Carry (`C=1`) if inside and returning `R0 = R2 = R3`,
+            // `R4 = tol_y - |dy|`, `R5 = tol_x - |dx|`. Boundary-verified against NBA Basketball.
+            0x170F => {
+                let ret_pc = cpu.r[5];
+                let base1 = cpu.r[1];
+                let base2 = 0x031D_u16.wrapping_add((cpu.r[3] & 7) * 8);
+                let x1 = i32::from(self.read(base1.wrapping_add(2)) >> 8);
+                let y1 = i32::from(self.read(base1.wrapping_add(3)) >> 8);
+                let x2 = i32::from(self.read(base2.wrapping_add(2)) >> 8);
+                let y2 = i32::from(self.read(base2.wrapping_add(3)) >> 8);
+                let tol_x = i32::from((cpu.r[4] >> 8) & 0xFF);
+                let tol_y = i32::from(cpu.r[4] & 0xFF);
+                let rem_x = tol_x - (x1 - x2).abs();
+                let rem_y = tol_y - (y1 - y2).abs();
+                cpu.r[0] = cpu.r[3];
+                cpu.r[2] = cpu.r[3];
+                cpu.r[4] = rem_y as u16;
+                cpu.r[5] = rem_x as u16;
+                cpu.flag_c = rem_x >= 0 && rem_y >= 0;
+                cpu.flag_s = false;
+                cpu.flag_z = false;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(64)
+            }
             // $1730 / $1731: Block copy R0 words from [R4++] to [R1++] using R5 as the destination
-            // auto-increment pointer (preserving return PC on stack). Leaves R4 = src + count,
-            // R5 = dst + count (used e.g. by River Raid `MOVR R5, R4; JSR R5, $1738`), R1 = last
-            // copied word, R0 = 0.
+            // auto-increment pointer. Leaves R4 = src + count, R5 = dst + count (used e.g. by River
+            // Raid `MOVR R5, R4; JSR R5, $1738`), R1 = last copied word, R0 = 0. `$1730` returns
+            // via `JR R5`; `$1731` skips `PSHR R5` and returns via `PULR R7`.
             0x1730 | 0x1731 => {
                 let ret_pc = cpu.r[5];
                 let count = cpu.r[0];
@@ -867,13 +1010,20 @@ impl Bus {
                 cpu.r[5] = dst;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
-                cpu.set_pc(ret_pc);
+                if pc == 0x1731 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
                 cpu.interruptible = true;
                 Some(20 + u32::from(count) * 18)
             }
             // $1738 / $1739: Zero R0 words starting at R4, preserving R0 and R1 and advancing R4
-            // by count. Boundary-verified across 156 games (R1 must remain preserved).
+            // by count. `$1738` returns via `JR R5`; `$1739` skips `PSHR R5` and returns via
+            // `PULR R7` (`R5 = 0`). Boundary-verified across 156 games and Star Wars ESB.
             0x1738 | 0x1739 => {
+                let ret_pc = cpu.r[5];
                 let count = cpu.r[0];
                 let mut dst = cpu.r[4];
                 for _ in 0..count {
@@ -881,15 +1031,24 @@ impl Bus {
                     dst = dst.wrapping_add(1);
                 }
                 cpu.r[4] = dst;
+                cpu.r[5] = 0;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
-                exec::return_r5(cpu);
+                if pc == 0x1739 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
+                cpu.interruptible = true;
                 Some(20 + u32::from(count) * 16)
             }
-            // $1741 / $1742: Fill R0 words starting at R4 with value in R1.
-            // Preserves R0 and R1 (verified by River Raid's 12-row BACKTAB clear loop at $5221);
-            // advances R4 by count.
+            // $1741 / $1742: Fill R0 words starting at R4 with value in R1. Preserves R0 and R1
+            // (verified by River Raid's 12-row BACKTAB clear loop at $5221); advances R4 by count.
+            // `$1741` returns via `JR R5`; `$1742` skips `PSHR R5` and returns via `PULR R7`.
+            // Boundary-verified against Checkers.
             0x1741 | 0x1742 => {
+                let ret_pc = cpu.r[5];
                 let count = cpu.r[0];
                 let val = cpu.r[1];
                 let mut dst = cpu.r[4];
@@ -898,9 +1057,16 @@ impl Bus {
                     dst = dst.wrapping_add(1);
                 }
                 cpu.r[4] = dst;
+                cpu.r[5] = val;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
-                exec::return_r5(cpu);
+                if pc == 0x1742 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
+                cpu.interruptible = true;
                 Some(20 + u32::from(count) * 16)
             }
             // $1745: Bit mask `R0 = 1 << (R0 & 15)`. Proven by B-17 Bomber, Dragonfire, Kool-Aid
@@ -1119,10 +1285,11 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(160)
             }
-            // $181E: Enable `$5002` process entry `R1` (clear bit 7 of its `$0126 + k*2` status
-            // byte) and return its callback address in `R0`. Boundary-verified against Mission X,
-            // NBA Basketball, and PGA Golf.
-            0x181E => {
+            // $181E / $181F: Enable `$5002` process entry `R1` (clear bit 7 of its `$0126 + k*2`
+            // status byte) and return its callback address in `R0`. `$181E` returns via `JR R5`;
+            // `$181F` skips `PSHR R5` and returns via `PULR R7`. Boundary-verified against Mission X,
+            // NBA Basketball, PGA Golf, and Turbo.
+            0x181E | 0x181F => {
                 let ret_pc = cpu.r[5];
                 if let Some(k) = self.proc_slot_for(cpu.r[1]) {
                     self.scratch_ram[0x26 + k * 2] &= !0x80;
@@ -1131,7 +1298,12 @@ impl Bus {
                 }
                 cpu.flag_s = (cpu.r[0] & 0x8000) != 0;
                 cpu.flag_z = cpu.r[0] == 0;
-                cpu.set_pc(ret_pc);
+                if pc == 0x181F {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
                 cpu.interruptible = true;
                 Some(80)
             }
@@ -1154,9 +1326,11 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(80)
             }
-            // $1838: Disable (stop) `$5002` process entry `R1` by setting bit 7 of `$0126 + k*2`.
-            // Boundary-verified against Air Strike, All-Star MLB, Armor Battle, and Astrosmash.
-            0x1838 => {
+            // $1838 / $1839: Disable (stop) `$5002` process entry `R1` by setting bit 7 of
+            // `$0126 + k*2`. `$1838` returns via `JR R5`; `$1839` skips `PSHR R5` and returns via
+            // `PULR R7`. Boundary-verified against Air Strike, All-Star MLB, Armor Battle,
+            // Astrosmash, and Turbo.
+            0x1838 | 0x1839 => {
                 let ret_pc = cpu.r[5];
                 if let Some(k) = self.proc_slot_for(cpu.r[1]) {
                     self.scratch_ram[0x26 + k * 2] |= 0x80;
@@ -1167,7 +1341,12 @@ impl Bus {
                 }
                 cpu.flag_s = (cpu.r[0] & 0x8000) != 0;
                 cpu.flag_z = cpu.r[0] == 0;
-                cpu.set_pc(ret_pc);
+                if pc == 0x1839 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
                 cpu.interruptible = true;
                 Some(80)
             }
@@ -1188,16 +1367,22 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(80)
             }
-            // $1867: Write NUL-terminated string at R1 to BACKTAB R4 with `R3 |= $8000` (preserving
-            // R1, clearing R0, leaving R5 pointing past the NUL terminator). Boundary-verified
-            // against Armor Battle, B-17 Bomber, Bump 'n' Jump, and King of the Mountain.
-            0x1867 => {
+            // $1867 / $1868: Write NUL-terminated string at R1 to BACKTAB R4 with `R3 |= $8000`
+            // (preserving R1, clearing R0, leaving R5 pointing past the NUL terminator). `$1867`
+            // returns via `JR R5`; `$1868` skips `PSHR R5` and returns via `PULR R7`.
+            // Boundary-verified against Armor Battle, B-17 Bomber, Bump 'n' Jump, and Go for the Gold.
+            0x1867 | 0x1868 => {
                 let ret_pc = cpu.r[5];
                 cpu.r[3] |= 0x8000;
                 let end_src = self.exec_print_string_ptr(cpu);
                 cpu.r[0] = 0;
                 cpu.r[5] = end_src;
-                cpu.set_pc(ret_pc);
+                if pc == 0x1868 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
                 cpu.interruptible = true;
                 Some(80)
             }
@@ -1347,13 +1532,17 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(48)
             }
-            // $19A1 / $19A3 / $19A8 / $19AD: Aim/move EXEC object toward target `R2 = (tx<<8|ty)`
-            // at speed `R3`, using rounded integer distance `round(sqrt(dx^2 + dy^2))`, signed
-            // half-divisor rounded velocity (`(d * 2 * R3 + dist/2) / dist`), and ceiling step
-            // count. Boundary-verified against TRON Deadly Discs, NBA Basketball, NFL Football,
-            // Championship Tennis, Illusions, and Donkey Kong.
-            0x19A1 | 0x19A3 | 0x19A8 | 0x19AD => {
-                let base = if pc == 0x19AD {
+            // $19A1 / $19A3 / $19A8 / $19A9 / $19AD / $19AE / $19B9 / $19BB: Aim/move EXEC object
+            // toward target `R2 = (tx<<8|ty)` at speed `R3`, using rounded integer distance
+            // `round(sqrt(dx^2 + dy^2))`, signed half-divisor rounded velocity
+            // (`(d * 2 * R3 + dist/2) / dist`), and ceiling step count. `$19AD`/`$19AE`/`$19B9`/
+            // `$19BB` take object index `R0 & 7` (computing `R1 = $031D + idx*8`); `$19A9`/`$19AE`
+            // are `PULR R7` siblings of `$19A8`/`$19AD`; `$19A3`/`$19BB` write velocity only.
+            // Boundary-verified against TRON Deadly Discs, NBA Basketball, NFL Football,
+            // Championship Tennis, Illusions, Donkey Kong, Triple Challenge, MLB, NASL Soccer, and
+            // Crazy Clones.
+            0x19A1 | 0x19A3 | 0x19A8 | 0x19A9 | 0x19AD | 0x19AE | 0x19B9 | 0x19BB => {
+                let base = if matches!(pc, 0x19AD | 0x19AE | 0x19B9 | 0x19BB) {
                     let ptr = 0x031D_u16.wrapping_add((cpu.r[0] & 7) * 8);
                     cpu.r[1] = ptr;
                     ptr
@@ -1386,7 +1575,7 @@ impl Bus {
                     };
                     let vel = (u16::from(vx) << 8) | u16::from(vy);
                     self.write(base.wrapping_add(4), vel);
-                    if pc == 0x19A3 {
+                    if matches!(pc, 0x19A3 | 0x19BB) {
                         cpu.r[0] = vel;
                         cpu.r[3] = spd as u16;
                     } else {
@@ -1396,7 +1585,7 @@ impl Bus {
                             0
                         };
                         self.write(base.wrapping_add(6), steps);
-                        if pc == 0x19A8 || pc == 0x19AD {
+                        if matches!(pc, 0x19A8 | 0x19A9 | 0x19AD | 0x19AE) {
                             self.write(base.wrapping_add(7), cpu.r[2]);
                             self.scratch_ram[0x3B + idx] = (orig_r3 & 0x00FF) as u8;
                         }
@@ -1404,7 +1593,13 @@ impl Bus {
                         cpu.r[3] = (spd + 1) as u16;
                     }
                 }
-                exec::return_r5(cpu);
+                if matches!(pc, 0x19A9 | 0x19AE) {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(200)
             }
             // $1A2F: Compute 16-direction compass angle (`0..15`, CCW from East, screen +y = South)
@@ -1532,6 +1727,18 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(36)
             }
+            // $1AA5: Stop active EXEC music/SFX (`$0149 = 0`), silence PSG registers
+            // `$01F0..$01FD`, and return via `PULR R7`. Boundary-verified against Donkey Kong.
+            0x1AA5 => {
+                self.scratch_ram[0x49] = 0;
+                self.exec_silence_psg();
+                cpu.r[3] = 0;
+                cpu.r[4] = 0;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(48)
+            }
             // $1AAD: EXEC per-frame sound pre-tick (returns `$FFFF` in `R0` when sound idle).
             0x1AAD => {
                 if self.scratch_ram[0x49] == 0 {
@@ -1641,9 +1848,10 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(120)
             }
-            // $1BBF: Start EXEC sound-effect script at `R5` with priority in `R3`, returning via
-            // `PULR R7`. Boundary-verified against Body Slam!, Deep Pockets, and Spiker.
-            0x1BBF => {
+            // $1BBF / $1BC2: Start EXEC sound-effect script at `R5` with priority in `R3`,
+            // returning via `PULR R7` (`$1BC2` starts unconditionally). Boundary-verified against
+            // Body Slam!, Deep Pockets, Spiker, and Donkey Kong Junior.
+            0x1BBF | 0x1BC2 => {
                 let prio = (cpu.r[3] & 0x00FF) as u8;
                 let param = (cpu.r[0] & 0x00FF) as u8;
                 self.exec_start_sfx(cpu.r[5], prio, param, false);
@@ -1760,14 +1968,15 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(160)
             }
-            // $1EB4 / $1EBD / $1EC4 / $1ED5: Built-in EXEC sound effects (buzz, 3-chord chime,
-            // short beep) starting our synthesized PSG presets via `exec_start_sfx`.
-            // Boundary-verified against Auto Racing, Carnival, Championship Tennis, and AD&D.
-            0x1EB4 | 0x1EBD | 0x1EC4 | 0x1ED5 => {
+            // $1EB4 / $1EBD / $1EBE / $1EC4 / $1ED5: Built-in EXEC sound effects (buzz, 3-chord
+            // chime, short beep) starting our synthesized PSG presets via `exec_start_sfx`. `$1EBE`
+            // is the `PULR R7` sibling of `$1EBD`. Boundary-verified against Auto Racing, Carnival,
+            // Championship Tennis, AD&D, and Popeye.
+            0x1EB4 | 0x1EBD | 0x1EBE | 0x1EC4 | 0x1ED5 => {
                 let ret_pc = cpu.r[5];
                 let (ptr, prio, param) = match pc {
                     0x1EB4 => (exec_sound::SOUND_BUZZ_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
-                    0x1EBD => (exec_sound::SOUND_CHIME_PTR, 0x80u8, 0x05u8),
+                    0x1EBD | 0x1EBE => (exec_sound::SOUND_CHIME_PTR, 0x80u8, 0x05u8),
                     0x1EC4 => (exec_sound::SOUND_CHIME_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
                     _ => (exec_sound::SOUND_BEEP_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
                 };
@@ -1776,7 +1985,12 @@ impl Bus {
                 cpu.r[3] = u16::from(prio);
                 cpu.r[4] = 0x0155;
                 cpu.r[5] = 0;
-                cpu.set_pc(ret_pc);
+                if pc == 0x1EBE {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                } else {
+                    cpu.set_pc(ret_pc);
+                }
                 cpu.interruptible = true;
                 Some(80)
             }
@@ -1798,8 +2012,9 @@ impl Bus {
         self.stic.reset();
         self.psg.write(8, 0x3F);
 
-        // $02F0 holds the active cartridge header address ($5000); CP1610 stack starts at $02F1.
-        self.system_ram[0x00F0] = 0x5000;
+        // $02F0 holds `hdr_base + $14` (the active header's MOB GRAM offset table pointer, `$5014`
+        // initially); CP1610 stack starts at `$02F1`.
+        self.system_ram[0x00F0] = 0x5014;
         cpu.r[6] = 0x02F1;
         // Install default EXEC VBlank ISR at $0100/$0101 and standard 20 Hz divider (3) at $0102.
         self.scratch_ram[0] = (exec::DEFAULT_ISR_TRAP & 0xFF) as u8;
@@ -1840,6 +2055,7 @@ impl Bus {
     /// Parses a cartridge header at `hdr_base`, applies STIC color defaults, and enters either
     /// its `$500C` bit-7 post-title hook or our clean built-in title screen.
     fn exec_boot_header(&mut self, cpu: &mut Cp1610, hdr_base: u16) {
+        self.system_ram[0x00F0] = hdr_base.wrapping_add(0x14);
         let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
         self.exec_state.header = hdr;
 
@@ -1937,7 +2153,6 @@ impl Bus {
             self.stic.write(0x20, 0, true); // Keep custom title screen enabled
         }
 
-        self.system_ram[0x00F0] = 0x5000;
         cpu.r[6] = 0x02F1;
         cpu.flag_i = true;
         cpu.set_pc(exec::TITLE_IDLE_LOOP);
@@ -2189,8 +2404,8 @@ impl Bus {
     fn proc_slot_for(&self, r1: u16) -> Option<usize> {
         let mut base = self.exec_state.header.process_table;
         if base < 0x4800 {
-            let hdr = self.system_ram[0x00F0];
-            if hdr >= 0x4800 && self.cartridge.is_mapped(hdr) {
+            let hdr = self.exec_header_base();
+            if self.cartridge.is_mapped(hdr) {
                 base = exec::read_bidecle(
                     |a| self.cartridge.read(a).unwrap_or(0),
                     hdr.wrapping_add(2),
@@ -2835,12 +3050,7 @@ impl Stateful for Bus {
         self.gram.state(io);
         self.exec_state.state(io);
         if io.loading() {
-            let b = self.system_ram[0x00F0];
-            let hdr_base = if b >= 0x4800 && (b & 0x0FFF) == 0 && self.cartridge.is_mapped(b) {
-                b
-            } else {
-                0x5000
-            };
+            let hdr_base = self.exec_header_base();
             for m in 0..8usize {
                 self.exec_state.header.mob_gram_offsets[m] =
                     self.peek(hdr_base.wrapping_add(0x14 + m as u16)) & 0x03FF;
