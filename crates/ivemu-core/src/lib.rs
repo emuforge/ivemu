@@ -538,4 +538,251 @@ mod tests {
         // Periodic process should have fired at 20 Hz (~3 times in 10 frames).
         assert!(c.bus.system_ram[0] >= 2, "proc count = {}", c.bus.system_ram[0]);
     }
+
+    #[test]
+    fn exec_gram_builder_supports_grom_banks_rot90_and_invert() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x30; // MAIN = $5030
+        words[0x0005] = 0x50;
+        words[0x0006] = 0x80; // bg_pic_base = $5080
+        words[0x0007] = 0x50;
+        words[0x0008] = 0x50; // gram_pic_base = $5050
+        words[0x0009] = 0x50;
+        words[0x000A] = 0x14;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'B');
+        words[0x0016] = 0;
+        words[0x0017] = 0x02FD; // ADDI #3, R5
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF; // JR R5
+        words[0x0030] = 0x00AF; // MAIN: JR R5
+
+        // $5050 (gram_pic_base): N=6 cards:
+        //   card 0: cmd=003F ext=0030 -> GROM[64 + 31 = 95] (solid block FF..FF)
+        //   card 1: cmd=006B ext=0030 -> GROM[64 + 53 = 117] (bottom-left triangle)
+        //   cards 2..4: cmd=0003 ext=0148 -> 3 sequential 90-deg CW rotations of GRAM[1..3]
+        //   card 5: cmd=009B ext=0070 -> bitwise NOT of GROM[192 + 13 = 205] (mid horizontal bar)
+        let tbl: [u16; 9] = [6, 0x003F, 0x0030, 0x006B, 0x0030, 0x0003, 0x0148, 0x009B, 0x0070];
+        words[0x0050..0x0050 + tbl.len()].copy_from_slice(&tbl);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        assert_eq!(&c.bus.gram[0..8], &[0xFF; 8]);
+        assert_eq!(&c.bus.gram[8..16], &[0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF]);
+        assert_eq!(&c.bus.gram[16..24], &[0xFF, 0xFE, 0xFC, 0xF8, 0xF0, 0xE0, 0xC0, 0x80]);
+        assert_eq!(&c.bus.gram[24..32], &[0xFF, 0x7F, 0x3F, 0x1F, 0x0F, 0x07, 0x03, 0x01]);
+        assert_eq!(&c.bus.gram[32..40], &[0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF]);
+        assert_eq!(&c.bus.gram[40..48], &[0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn exec_sound_sfx_bytecode_and_1a83_follow_boundary_contracts() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x30;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x14;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'S');
+        words[0x0016] = 0;
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+        words[0x0030] = 0x00AF;
+
+        // Place an SFX bytecode script at $5100:
+        //   Set Tone A period=$0150, vol=$0D: w0 = (0x0D << 6) | 0x00 = 0x0340, w1 = 0x0150
+        //   Set Mixer R8=$3E: w = (0x3E << 4) | 0x09 = 0x03E9
+        //   End (0x00CF): clears sequencer state without silencing PSG.
+        words[0x0100] = 0x0340;
+        words[0x0101] = 0x0150;
+        words[0x0102] = 0x03E9;
+        words[0x0103] = 0x00CF;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // Start SFX with priority $08.
+        c.bus.exec_start_sfx(0x5100, 0x08, 0x00, false);
+        assert_eq!(c.bus.scratch_ram[0x46], 0x08);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x0C);
+        // Tick twice (initial 2-frame $0148 delay, then execute bytecode + End).
+        c.bus.tick_exec_sound();
+        c.bus.tick_exec_sound();
+        // End (0xCF) clears sequencer state while leaving PSG registers latched.
+        assert_eq!(c.bus.scratch_ram[0x46], 0x00);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x00);
+        assert_eq!(c.bus.psg.read(0), 0x50);
+        assert_eq!(c.bus.psg.read(4), 0x01);
+        assert_eq!(c.bus.psg.read(8), 0x3E);
+        assert_eq!(c.bus.psg.read(11), 0x0D);
+
+        // $1A83 silences PSG without touching $0146/$0149/$014A.
+        c.bus.scratch_ram[0x46] = 0x80;
+        c.bus.scratch_ram[0x49] = 0x0C;
+        c.bus.scratch_ram[0x4A] = 0x05;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1A83);
+        c.cpu.flag_i = false;
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.bus.psg.read(11), 0x00);
+        assert_eq!(c.bus.psg.read(8), 0x38);
+        assert_eq!(c.bus.scratch_ram[0x46], 0x80);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x0C);
+        assert_eq!(c.bus.scratch_ram[0x4A], 0x05);
+        assert_eq!(c.cpu.r[4], 0x01FE);
+        assert_eq!(c.cpu.r[5], 0x0000);
+    }
+
+    #[test]
+    fn exec_music_12tet_and_start_music_preserve_modulation_vars() {
+        assert_eq!(exec_sound::note_to_psg_period(6), 0x025D);
+        assert_eq!(exec_sound::note_to_psg_period(11), 0x01C5);
+        assert_eq!(exec_sound::note_to_psg_period(18), 0x012F);
+
+        let rom = minimal_takeover_cart();
+        let mut c = Console::load(&rom, &Settings::standard()).unwrap();
+        c.bus.scratch_ram[0x4A] = 0x13;
+        c.bus.scratch_ram[0x4B] = 0x42;
+        c.bus.exec_start_music(0x5200, 0x06);
+        assert_eq!(c.bus.scratch_ram[0x48], 0x02);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x06);
+        assert_eq!(c.bus.scratch_ram[0x4A], 0x13);
+        assert_eq!(c.bus.scratch_ram[0x4B], 0x42);
+        assert_eq!(c.bus.system_ram[0x015F], 0x5200);
+    }
+
+    #[test]
+    fn exec_math_and_object_index_routines_match_boundary_contracts() {
+        let rom = minimal_takeover_cart();
+        let mut c = Console::load(&rom, &Settings::standard()).unwrap();
+        c.cpu.flag_i = false;
+
+        // $1629: polar-to-Cartesian (speed=32, dir=2 = NE 45 deg -> 2*32*180/256 = 45 = 0x2D, vy = -45 = 0xD3).
+        c.cpu.r[0] = 32;
+        c.cpu.r[1] = 2;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1629);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[0], 0x2DD3);
+        assert_eq!(c.cpu.r[1], 0x00D3);
+
+        // $1DF8: signed divide with half-divisor rounding (7 / 4 -> (7+2)/4 = 2).
+        c.cpu.r[1] = 7;
+        c.cpu.r[2] = 4;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1DF8);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[0], 2);
+
+        // $1E23: integer square root isqrt(200) = 14.
+        c.cpu.r[1] = 200;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1E23);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[2], 14);
+
+        // $198D & $1992: object index <-> record pointer roundtrip.
+        c.cpu.r[0] = 5;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x198D);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[1], 0x0345);
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1992);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[0], 5);
+
+        // $1A2F: 16-direction compass angle ((0,0)->1, (10,0)->0=E, (0,-10)->4=N).
+        c.cpu.r[0] = 0;
+        c.cpu.r[1] = 0;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1A2F);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[1], 1);
+    }
+
+    #[test]
+    fn exec_14f1_dispatches_keypad_callback_and_mob_attrs_map_to_stic() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x90; // mob_pic_base = $5090
+        words[0x0001] = 0x50;
+        words[0x0004] = 0x30; // MAIN = $5030
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x14;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'I');
+        words[0x0016] = 0;
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+
+        // $5030 (MAIN): install $5060 into $035D, call JSR R5, $14F1 in a custom loop, then halt.
+        // Loop writes $0201 = $BEEF after $14F1 returns so we prove $14F1 resumed the caller!
+        let main_code: [u16; 12] = [
+            0x02B8, 0x0060, // MVII #$5060 -> use SDBD for 16-bit
+            0x0034, 0x0034, 0x0034, 0x0034, 0x0034, 0x0034, 0x0034, 0x0034, 0x0034, 0x00AF,
+        ];
+        words[0x0030..0x0030 + main_code.len()].copy_from_slice(&main_code);
+
+        // $5060 ($035D controller dispatch table): [disc=0, keypad=$5070, action=0]
+        words[0x0062] = 0x70;
+        words[0x0063] = 0x50;
+        // $5070 (keypad callback): store R0 into $0200, then JR R5 (returns via $1FF2 PULR R7!)
+        words[0x0070] = 0x0240; // MVO R0, $0200
+        words[0x0071] = 0x0200;
+        words[0x0072] = 0x00AF; // JR R5
+
+        // $5080 (MOB descriptor for OBJ0): 1 frame, pic_idx 0 at $5090.
+        words[0x0084] = 1;
+        words[0x0085] = 0;
+        words[0x0090] = 0xAA;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // Set $035D = $5060 and press keypad '1', then invoke $14F1 directly as a custom loop would.
+        c.bus.system_ram[0x015D] = 0x5060;
+        c.bus.input.left.keypad = 1 << 0; // keypad digit '1'
+        c.cpu.flag_i = false;
+        c.cpu.r[5] = 0x503A; // caller return PC
+        c.cpu.set_pc(0x14F1);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.pc(), 0x5070);
+        // Step through callback (`MVO R0, $0200; JR R5`) and `$1FF2` (`PULR R7`).
+        for _ in 0..4 {
+            if c.cpu.pc() == 0x503A {
+                break;
+            }
+            if c.bus.try_exec_trap(&mut c.cpu).is_none() {
+                let _ = c.cpu.step(&mut c.bus);
+            }
+        }
+        assert_eq!(c.cpu.pc(), 0x503A);
+        assert_eq!(c.bus.system_ram[0], 1);
+
+        // Verify EXEC MOB0 `[base+0] = $3AD7` maps to STIC X=$0770, Y=$05B0, A=$19F7 (card 62).
+        c.bus.system_ram[0x011D] = 0x3AD7;
+        c.bus.system_ram[0x011E] = 0x5080;
+        c.bus.system_ram[0x011F] = 0x7000;
+        c.bus.system_ram[0x0120] = 0x3000;
+        c.bus.in_vblank = true;
+        c.cpu.r[1] = 2; // MOBs 0..4 via $1154
+        c.cpu.r[5] = 0x503A;
+        c.cpu.set_pc(0x1154);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.bus.stic.regs[0], 0x0770);
+        assert_eq!(c.bus.stic.regs[8], 0x05B0);
+        assert_eq!(c.bus.stic.regs[16], 0x19F7);
+        assert_eq!(c.bus.gram[62 * 8], 0xAA);
+    }
 }

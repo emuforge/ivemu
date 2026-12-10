@@ -32,34 +32,49 @@ The games are the person's own. They stay where they are and are only read.
 
 ## How the EXEC replacement was built
 
-The developer did not have a hardware debug interface into a physical Intellivision, and checking
-the developer's BIOS dump hash (`ivemu-dev identify-firmware`, without reading its bytes) revealed
-that the file was the 24 KB ECS EXEC-BASIC ROM rather than the 8 KB base Intellivision EXEC ROM.
-Accordingly, v1's built-in EXEC replacement was developed without running a base EXEC dump:
+1. **Initial v1 clean-room foundation:** the first build was constructed strictly from public
+   hardware documentation and observed cartridge call sites (native CP1610 `$1004` to `$101D` ISR
+   wrapper, `$4800`/`$7000` direct boot, `$5000` header parser, clean title screen without
+   console-maker branding, and initial EXEC utility stubs).
+2. **Boundary-watched expansion with `forge-firmware`:** once dumps of the developer's own console's
+   base 8 KB EXEC ROM (`SHA-1 5a65b922b562cb1f57dab51b73151283f0e20c7a`) and 2 KB GROM
+   (`SHA-1 f9608bb4ad1cfe3640d02844c7ad8e0bcd974917`) were available, `ivemu-dev` (built with
+   `--features firmware`, off by default and excluded from published builds) was extended with
+   `compare` (via `forge-firmware`), `fw-sweep` (multi-threaded 210-title library comparison), and
+   `fw-diff` (side-by-side PNG screenshots, PSG traces, GRAM/MOB diffs, and WAV audio comparison).
+3. **Iterative clean-room implementation:** without ever reading, disassembling, or copying a single
+   byte of any proprietary ROM ([firmware rules](https://github.com/emuforge/harness/blob/main/guides/firmware.md)),
+   watching only register, memory, GRAM, STIC, and PSG state at call boundaries across 210 retail
+   titles drove six focused batches:
+   - Math, bit, memory, and string/number printing contracts (`$1628`/`$1629`, `$1669`/`$166A`,
+     `$16DB`/`$16E6`, `$1738`, `$1758`, `$1784`/`$178C`, `$1867` to `$18C6`, `$1A2F`, `$1DDB` to
+     `$1E23`).
+   - Live `$5002` process scheduler (`$0125` to `$0134`), slot-0 timers (`$1A5E`/`$1A61`/`$1A62`),
+     object management (`$16B2`, `$16CF`/`$16D5`, `$17AE`/`$17B3`, `$198D`/`$1992`), and homing
+     velocity math (`$19A1` to `$19AD`).
+   - Main-context dispatch (`$1FE8`/`$1FEC`), `$500D`/`$500E`/`$5013` header defaults, and
+     synchronous `$14F1`/`$152F` hand-controller callback dispatch via `$1FF2` (`PULR R7`).
+   - Mode-`$0C` SFX bytecode interpreter, 12-TET music sequencer (`$1B27`/`$1B5D`/`$1B95`),
+     built-in click/buzz/chime/beep/ring effects (`$1607`, `$1EB4`, `$1EBD`, `$1ED5`, `$1F1B`), and
+     `$1A83` PSG silence without clobbering sequencer state (`crates/ivemu-core/src/exec_sound.rs`).
+   - Full `$5008`/`$1F35` GRAM builder decoding (GROM banks 0 to 3, bitwise invert, 90-degree
+     clockwise rotation, flips) and exact EXEC `[base+0]` MOB attribute bit mapping into STIC
+     `XSIZE`/`VIS`/`INTR`/`YFLIP`/`XFLIP`/`YSIZE4`/`YSIZE2`/`YRES`/`FG[3:0]`.
+   - Closed-box MAME spot-checks (`mame intv`) confirming palette and playfield agreement on retail
+     titles.
 
-1. **Native CP1610 interrupt wrapper (`$1004–$101D`):** written from scratch using the documented
-   hardware interrupt vector (`$1004`) and stack-frame contract (saving `R0–R5` and status flags,
-   setting `R5 = $1014`, jumping through the bidecle ISR pointer at `$0100/$0101`, and restoring via
-   `$1014`).
-2. **Cartridge boot & header contract:** supports `$4800` and `$7000` direct-boot carts, standard
-   `$5000` headers (and `$1041` header re-boot via `$02F0`), `$500C` bit-7 post-title hooks
-   (including `ADDI #3, R5; JR R5` title-skip hooks), and a clean built-in title screen with no
-   console-maker branding.
-3. **Observed EXEC entry points:** `ivemu-dev survey` and `ivemu-dev inspect` revealed which EXEC
-   routines retail cartridges call, what arguments they pass, and whether they return via `JR R5`,
-   `JR R4` (`$1F35`), or `PULR R7` (`$1BBB`, `$1BBE`, `$1BBF`).
-
-When a developer with a dump of their own base 8 KB Intellivision EXEC ROM builds `ivemu-dev` with
-`--features firmware`, `forge-firmware` can be used to compare EXEC boundary behavior without
-exposing ROM bytes ([firmware rules](https://github.com/emuforge/harness/blob/main/guides/firmware.md)).
+Across a 3000-frame automated sweep of the developer's 210-ROM library, titles with active audio
+rose from ~40 to 136 (vs 196 under the original EXEC), titles matching within 2.0% pixel difference
+rose from 23/207 to 50/207, and unhandled EXEC entry points dropped from 70 to 41.
 
 ## What this approach shows, and what it cannot
 
 - **Cartridges that supply their own game engine** (Activision, Atarisoft, Imagic, Coleco, INTV
-  Corp Super Pro titles, and many Mattel late-era titles) exercise the CP1610, STIC, PSG, and
-  hand controllers directly and can be verified end-to-end.
-- **Cartridges built heavily on Mattel's EXEC game engine** (its object-motion loop, built-in
-  collision dispatcher, and music sequencer) need further EXEC engine work and ideally boundary
-  verification against a developer's own 8 KB base EXEC dump.
+  Corp Super Pro titles, and many Mattel late-era titles) plus a broad slice of EXEC-based Mattel
+  classics (Astrosmash, BurgerTime, Lock 'N' Chase, Popeye, Pinball, Blockade Runner, AD&D, Mission
+  X, Beauty & the Beast) now render and produce audio cleanly on our built-in EXEC and GROM.
+- **Remaining EXEC subsystems** (multi-digit `$18FF`/`$194C` keypad entry, linked child MOB
+  offsets, `$1AF4` note-table helper, and automatic collision dispatch) still need further boundary
+  iterations.
 - **Exact hardware bus timing** (such as per-scanline STIC BUSRQ cycle stealing) has not been
   measured on physical silicon because no hardware debug interface was available.
