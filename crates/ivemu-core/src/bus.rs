@@ -56,7 +56,9 @@ pub struct Bus {
     pub exec_state: ExecState,
     /// Current controller inputs.
     pub input: Input,
-    /// Whether the STIC is currently inside its VBlank access window.
+    /// Whether the STIC is currently inside VBlank Period 1 (`$0000`–`$003F` register access).
+    pub in_vblank1: bool,
+    /// Whether the STIC is currently inside VBlank Period 1 + 2 (GRAM/GROM access and `SR1`).
     pub in_vblank: bool,
     /// Total CPU cycles executed since reset.
     pub total_cycles: u64,
@@ -91,6 +93,7 @@ impl Bus {
             builtin_exec: true,
             exec_state: ExecState::default(),
             input: Input::default(),
+            in_vblank1: true,
             in_vblank: true,
             total_cycles: 0,
             audio_accum: 0.0,
@@ -283,6 +286,7 @@ impl Bus {
         self.psg.write(8, 0x3F); // tones/noise disabled, ports A/B input
         self.ivoice.reset();
         self.exec_state.reset();
+        self.in_vblank1 = true;
         self.in_vblank = true;
         self.total_cycles = 0;
         self.audio_accum = 0.0;
@@ -1721,8 +1725,9 @@ impl Bus {
             return;
         }
         if let Some(w7000) = self.cartridge.read(0x7000)
-            && (w7000 & 0x03FF) == 0x0003
-            && (self.cartridge.read(0x7001).unwrap_or(0) & 0x03FF) != 0x0003
+            && (!self.cartridge.is_mapped(0x5000)
+                || ((w7000 & 0x03FF) == 0x0003
+                    && (self.cartridge.read(0x7001).unwrap_or(0) & 0x03FF) != 0x0003))
         {
             self.exec_state.phase = ExecPhase::RunningGame;
             cpu.r[5] = exec::EXEC_MAIN_LOOP;
@@ -2515,9 +2520,12 @@ impl CpuBus for Bus {
     }
 
     fn read(&mut self, addr: u16) -> u16 {
-        let video_ok = self.in_vblank || !self.stic.is_display_active();
+        let blanked = !self.stic.is_display_active();
+        let stic_ok = self.in_vblank1 || blanked;
+        let gram_ok = self.in_vblank || blanked;
         match addr {
-            0x0000..=0x003F => self.stic.read(addr, video_ok),
+            // STIC control registers are accessible during VBlank Period 1 (or while blanked).
+            0x0000..=0x003F => self.stic.read(addr, stic_ok),
             0x0080..=0x0081 => self.ivoice.read(addr).unwrap_or(0xFFFF),
             0x0100..=0x01EF => u16::from(self.scratch_ram[usize::from(addr - 0x0100)]),
             0x01F0..=0x01FF => u16::from(self.psg.read((addr & 0x000F) as u8)),
@@ -2529,14 +2537,14 @@ impl CpuBus for Bus {
                 self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF
             }
             0x3000..=0x37FF => {
-                if video_ok {
+                if gram_ok {
                     u16::from(self.grom[usize::from(addr - 0x3000)])
                 } else {
                     0xFFFF
                 }
             }
             0x3800..=0x3FFF => {
-                if video_ok {
+                if gram_ok {
                     u16::from(self.gram[usize::from(addr & 0x01FF)])
                 } else {
                     0xFFFF
@@ -2547,14 +2555,16 @@ impl CpuBus for Bus {
     }
 
     fn write(&mut self, addr: u16, value: u16) {
-        let video_ok = self.in_vblank || !self.stic.is_display_active();
+        let blanked = !self.stic.is_display_active();
+        let stic_ok = self.in_vblank1 || blanked;
+        let gram_ok = self.in_vblank || blanked;
         if let Some(writes) = &mut self.port_writes
             && matches!(addr, 0x0000..=0x003F | 0x0080..=0x0081 | 0x01F0..=0x01FF | 0x3800..=0x3FFF)
         {
             writes.push((addr, value));
         }
         match addr {
-            0x0000..=0x003F => self.stic.write(addr, value, video_ok),
+            0x0000..=0x003F => self.stic.write(addr, value, stic_ok),
             0x0040..=0x005F => self.cartridge.write(addr, value),
             0x0080..=0x0081 => self.ivoice.write(addr, value),
             0x0100..=0x01EF => {
@@ -2563,7 +2573,7 @@ impl CpuBus for Bus {
             0x01F0..=0x01FF => self.psg.write((addr & 0x000F) as u8, (value & 0x00FF) as u8),
             0x0200..=0x035F => self.system_ram[usize::from(addr - 0x0200)] = value,
             0x3800..=0x3FFF => {
-                if video_ok {
+                if gram_ok {
                     self.gram[usize::from(addr & 0x01FF)] = (value & 0x00FF) as u8;
                 }
             }
@@ -2591,6 +2601,7 @@ impl Stateful for Bus {
         self.gram.state(io);
         self.exec_state.state(io);
         self.input.state(io);
+        self.in_vblank1.state(io);
         self.in_vblank.state(io);
         self.total_cycles.state(io);
         self.audio_accum.state(io);

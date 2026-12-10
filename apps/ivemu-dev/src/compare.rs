@@ -730,6 +730,12 @@ struct SweepGameResult {
     ours_audio_frames: usize,
     real_audio_rms: f64,
     ours_audio_rms: f64,
+    real_env_frames: usize,
+    ours_env_frames: usize,
+    real_note_changes: usize,
+    ours_note_changes: usize,
+    real_end_rms: f64,
+    ours_end_rms: f64,
     diff_pcts: Vec<(usize, f64)>,
     mean_diff_pct: f64,
     real_exec_calls: BTreeMap<u16, (u64, u16)>, // entry -> (count, first_caller_pc)
@@ -1015,16 +1021,58 @@ pub fn cmd_fw_sweep(args: &[String]) -> ExitCode {
         );
     }
 
+    // Audio quality outliers: both sides audible, yet envelope usage, note rate, or tail drone
+    // diverge significantly (catches Frogger-class music/SFX bugs even when audio_active=1).
+    let mut audio_outliers: Vec<(&SweepGameResult, String)> = Vec::new();
+    for r in &results {
+        if !r.loaded || !r.real_display {
+            continue;
+        }
+        let mut flags = Vec::new();
+        if r.real_env_frames >= 20 && r.ours_env_frames == 0 {
+            flags.push(format!("NO_ENV(real={})", r.real_env_frames));
+        } else if r.real_env_frames == 0 && r.ours_env_frames >= 30 {
+            flags.push(format!("EXTRA_ENV(ours={})", r.ours_env_frames));
+        }
+        if r.real_audio_frames >= 30 && r.ours_audio_frames >= 30 {
+            if r.real_note_changes >= 15 && r.ours_note_changes * 2 < r.real_note_changes {
+                flags.push(format!("SLOW_NOTES({}/{})", r.ours_note_changes, r.real_note_changes));
+            }
+            if r.real_end_rms < 0.005 && r.ours_end_rms > 0.04 {
+                flags.push(format!("STUCK_DRONE({:.3}vs{:.3})", r.ours_end_rms, r.real_end_rms));
+            }
+        }
+        if !flags.is_empty() {
+            audio_outliers.push((r, flags.join(",")));
+        }
+    }
+    println!("\n=== Audio quality outliers ({}) ===", audio_outliers.len());
+    for (r, why) in audio_outliers.iter().take(35) {
+        println!(
+            "  {:<36} aud={:4}/{:4} env={:4}/{:4} notes={:3}/{:3} rms={:.3}/{:.3}  {}",
+            why,
+            r.real_audio_frames,
+            r.ours_audio_frames,
+            r.real_env_frames,
+            r.ours_env_frames,
+            r.real_note_changes,
+            r.ours_note_changes,
+            r.real_audio_rms,
+            r.ours_audio_rms,
+            r.name
+        );
+    }
+
     if let Some(ref out) = out_dir {
         let mut tsv = String::from(
-            "name\tloaded\treal_disp\tours_disp\treal_mot\tours_mot\treal_mobs\tours_mobs\treal_aud\tours_aud\treal_rms\tours_rms\tmean_diff_pct\tcheckpoints\tours_unhandled\n",
+            "name\tloaded\treal_disp\tours_disp\treal_mot\tours_mot\treal_mobs\tours_mobs\treal_aud\tours_aud\treal_rms\tours_rms\treal_env\tours_env\treal_notes\tours_notes\treal_end_rms\tours_end_rms\tmean_diff_pct\tcheckpoints\tours_unhandled\n",
         );
         for r in &results {
             let ck: Vec<String> = r.diff_pcts.iter().map(|(f, p)| format!("{f}:{p:.2}")).collect();
             let unh: Vec<String> =
                 r.ours_unhandled.iter().map(|(a, c)| format!("${a:04X}:{c}")).collect();
             tsv.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.2}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.2}\t{}\t{}\n",
                 r.name,
                 u8::from(r.loaded),
                 u8::from(r.real_display),
@@ -1037,6 +1085,12 @@ pub fn cmd_fw_sweep(args: &[String]) -> ExitCode {
                 r.ours_audio_frames,
                 r.real_audio_rms,
                 r.ours_audio_rms,
+                r.real_env_frames,
+                r.ours_env_frames,
+                r.real_note_changes,
+                r.ours_note_changes,
+                r.real_end_rms,
+                r.ours_end_rms,
                 r.mean_diff_pct,
                 ck.join(","),
                 unh.join(","),
@@ -1080,6 +1134,12 @@ fn sweep_one_game(
         ours_audio_frames: 0,
         real_audio_rms: 0.0,
         ours_audio_rms: 0.0,
+        real_env_frames: 0,
+        ours_env_frames: 0,
+        real_note_changes: 0,
+        ours_note_changes: 0,
+        real_end_rms: 0.0,
+        ours_end_rms: 0.0,
         diff_pcts: Vec::new(),
         mean_diff_pct: 100.0,
         real_exec_calls: BTreeMap::new(),
@@ -1109,6 +1169,15 @@ fn sweep_one_game(
     let mut ours_audio_frames = 0usize;
     let mut real_rms_sum = 0.0f64;
     let mut ours_rms_sum = 0.0f64;
+    let mut real_env_frames = 0usize;
+    let mut ours_env_frames = 0usize;
+    let mut real_note_changes = 0usize;
+    let mut ours_note_changes = 0usize;
+    let mut prev_real_tones = [0u8; 6];
+    let mut prev_ours_tones = [0u8; 6];
+    let mut real_end_rms_sum = 0.0f64;
+    let mut ours_end_rms_sum = 0.0f64;
+    let mut end_rms_cnt = 0usize;
     let mut diff_pcts = Vec::with_capacity(checkpoints.len());
 
     let mut prev_pc = real.cpu.pc();
@@ -1133,10 +1202,10 @@ fn sweep_one_game(
         });
         ours.run_frame(inp);
 
-        if real.bus.stic.display_enabled {
+        if real.bus.stic.is_display_active() {
             real_display = true;
         }
-        if ours.bus.stic.display_enabled {
+        if ours.bus.stic.is_display_active() {
             ours_display = true;
         }
 
@@ -1149,6 +1218,43 @@ fn sweep_one_game(
         }
         if o_rms > 0.002 {
             ours_audio_frames += 1;
+        }
+        if f + 30 >= frames {
+            real_end_rms_sum += r_rms;
+            ours_end_rms_sum += o_rms;
+            end_rms_cnt += 1;
+        }
+        let r_env = (11..=13u8).any(|r| (real.bus.psg.read(r) & 0x30) != 0);
+        let o_env = (11..=13u8).any(|r| (ours.bus.psg.read(r) & 0x30) != 0);
+        if r_rms > 0.002 && r_env {
+            real_env_frames += 1;
+        }
+        if o_rms > 0.002 && o_env {
+            ours_env_frames += 1;
+        }
+        let r_tones = [
+            real.bus.psg.read(0),
+            real.bus.psg.read(1),
+            real.bus.psg.read(2),
+            real.bus.psg.read(4),
+            real.bus.psg.read(5),
+            real.bus.psg.read(6),
+        ];
+        if r_rms > 0.002 && r_tones != prev_real_tones {
+            real_note_changes += 1;
+            prev_real_tones = r_tones;
+        }
+        let o_tones = [
+            ours.bus.psg.read(0),
+            ours.bus.psg.read(1),
+            ours.bus.psg.read(2),
+            ours.bus.psg.read(4),
+            ours.bus.psg.read(5),
+            ours.bus.psg.read(6),
+        ];
+        if o_rms > 0.002 && o_tones != prev_ours_tones {
+            ours_note_changes += 1;
+            prev_ours_tones = o_tones;
         }
 
         if f >= 180 && f % 30 == 0 {
@@ -1196,6 +1302,12 @@ fn sweep_one_game(
         ours_audio_frames,
         real_audio_rms: real_rms_sum / frames.max(1) as f64,
         ours_audio_rms: ours_rms_sum / frames.max(1) as f64,
+        real_env_frames,
+        ours_env_frames,
+        real_note_changes,
+        ours_note_changes,
+        real_end_rms: real_end_rms_sum / end_rms_cnt.max(1) as f64,
+        ours_end_rms: ours_end_rms_sum / end_rms_cnt.max(1) as f64,
         diff_pcts,
         mean_diff_pct,
         real_exec_calls,
@@ -1428,8 +1540,8 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             let gram_diffs = (0..512).filter(|&k| real.bus.gram[k] != ours.bus.gram[k]).count();
             println!(
                 "frame {f:4}: pixel_diff={diff:5.2}%  backtab_diff={backtab_diffs:3}/240  gram_diff={gram_diffs:3}/512  disp={}/{}  real_rms={:.3} ours_rms={:.3}",
-                u8::from(real.bus.stic.display_enabled),
-                u8::from(ours.bus.stic.display_enabled),
+                u8::from(real.bus.stic.is_display_active()),
+                u8::from(ours.bus.stic.is_display_active()),
                 audio_rms(real.audio_samples()),
                 audio_rms(ours.audio_samples())
             );
@@ -1650,6 +1762,481 @@ fn write_side_by_side_png(path: &Path, real_rgba: &[u8], ours_rgba: &[u8]) -> st
     push_png_chunk(&mut png, *b"IDAT", &zlib);
     push_png_chunk(&mut png, *b"IEND", &[]);
     fs::write(path, png)
+}
+
+/// Writes a single-panel 24-bit RGB PNG from an RGBA8 framebuffer (`WIDTH x HEIGHT`).
+fn write_single_png(path: &Path, rgba: &[u8]) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity(HEIGHT * (1 + WIDTH * 3));
+    for y in 0..HEIGHT {
+        raw.push(0);
+        for x in 0..WIDTH {
+            let p = (y * WIDTH + x) * 4;
+            raw.extend_from_slice(&rgba[p..p + 3]);
+        }
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0;
+    while pos < raw.len() {
+        let len = (raw.len() - pos).min(65535);
+        let last = pos + len == raw.len();
+        zlib.push(u8::from(last));
+        let l16 = len as u16;
+        zlib.extend_from_slice(&l16.to_le_bytes());
+        zlib.extend_from_slice(&(!l16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(WIDTH as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(HEIGHT as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    fs::write(path, png)
+}
+
+/// Captures a single attract-mode snapshot (and optional WAV) running with the external EXEC + GROM
+/// and `Input::default()`, matching MAME `-seconds_to_run` for automated hardware comparison.
+///
+/// Usage:
+/// `ivemu-dev fw-snap <rom> --firmware <exec.bin> --grom <grom.bin> [--frames 300] --out /tmp/snap.png [--wav /tmp/snap.wav]`
+pub fn cmd_fw_snap(args: &[String]) -> ExitCode {
+    let mut rom_path: Option<PathBuf> = None;
+    let mut fw_path: Option<PathBuf> = None;
+    let mut grom_path: Option<PathBuf> = None;
+    let mut out_png: Option<PathBuf> = None;
+    let mut out_wav: Option<PathBuf> = None;
+    let mut frames: usize = 300;
+    let mut trace_stic = false;
+    let mut no_ivoice = false;
+    let mut watch_crash = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--firmware" => {
+                i += 1;
+                fw_path = args.get(i).map(PathBuf::from);
+            }
+            "--grom" => {
+                i += 1;
+                grom_path = args.get(i).map(PathBuf::from);
+            }
+            "--frames" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    frames = v;
+                }
+            }
+            "--out" => {
+                i += 1;
+                out_png = args.get(i).map(PathBuf::from);
+            }
+            "--wav" => {
+                i += 1;
+                out_wav = args.get(i).map(PathBuf::from);
+            }
+            "--trace-stic" => {
+                trace_stic = true;
+            }
+            "--no-ivoice" => {
+                no_ivoice = true;
+            }
+            "--watch-crash" => {
+                watch_crash = true;
+            }
+            other if !other.starts_with('-') && rom_path.is_none() => {
+                rom_path = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(rom_path), Some(fw_path), Some(out_png)) = (rom_path, fw_path, out_png) else {
+        eprintln!(
+            "usage: ivemu-dev fw-snap <rom> --firmware <exec.bin> [--grom <grom.bin>] [--frames 300] --out <png> [--wav <wav>]"
+        );
+        return ExitCode::FAILURE;
+    };
+    if in_repository(&out_png) || out_wav.as_ref().is_some_and(|w| in_repository(w)) {
+        eprintln!("refusing output inside a git repository");
+        return ExitCode::FAILURE;
+    }
+
+    let Ok(exec_rom) = load_exec_rom(&fw_path) else {
+        eprintln!("failed to load EXEC dump");
+        return ExitCode::FAILURE;
+    };
+    let grom = grom_path.as_ref().and_then(|p| load_grom(p).ok());
+    let Ok(bytes) = fs::read(&rom_path) else {
+        eprintln!("cannot read {}", rom_path.display());
+        return ExitCode::FAILURE;
+    };
+    let mut settings = Settings::standard();
+    if no_ivoice {
+        settings.intellivoice = false;
+    }
+    let Ok(mut console) = Console::load(&bytes, &settings) else {
+        eprintln!("failed to load ROM");
+        return ExitCode::FAILURE;
+    };
+    console.bus.install_external_firmware(exec_rom, grom);
+
+    let mut wav: Vec<i16> = Vec::new();
+    let mut crashed = false;
+    for f in 0..frames {
+        if watch_crash && !crashed {
+            let mut ring: Vec<(u16, [u16; 7], u8)> = Vec::with_capacity(64);
+            let mut hit = false;
+            console.run_frame_stepped(Input::default(), &mut |cpu, bus| {
+                if hit {
+                    return;
+                }
+                let pc = cpu.pc();
+                if ring.len() == 64 {
+                    ring.remove(0);
+                }
+                let mut regs = [0u16; 7];
+                regs.copy_from_slice(&cpu.r[..7]);
+                ring.push((pc, regs, cpu.status_byte()));
+                if bus.peek(pc) == 0xFFFF || (0x3000..=0x3FFF).contains(&pc) {
+                    hit = true;
+                    println!("CRASH at f={f} pc=${pc:04X}:");
+                    for (p, r, st) in ring.iter().rev().take(25).rev() {
+                        println!(
+                            "  pc=${p:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} SP={:04X} ST={:02X}",
+                            r[0], r[1], r[2], r[3], r[4], r[5], r[6], st
+                        );
+                    }
+                }
+            });
+            if hit {
+                crashed = true;
+            }
+        } else if trace_stic {
+            let prev_pc = console.cpu.pc();
+            let prev_i = console.cpu.flag_i;
+            let frame_start_cyc = console.bus.total_cycles;
+            let mut cart_entries: Vec<(u64, u16, bool)> = Vec::new();
+            let mut stic_log: Vec<(u64, bool, bool, u16, u16)> = Vec::new();
+            let mut prev_in_cart = false;
+            console.bus.port_writes = Some(Vec::new());
+            console.run_frame_stepped(Input::default(), &mut |cpu, bus| {
+                let pc = cpu.pc();
+                let in_cart = pc >= 0x5000;
+                if in_cart && !prev_in_cart && cart_entries.len() < 16 {
+                    cart_entries.push((bus.total_cycles - frame_start_cyc, pc, bus.in_vblank));
+                }
+                prev_in_cart = in_cart;
+                if let Some(writes) = &bus.port_writes
+                    && stic_log.len() < writes.len()
+                {
+                    for &(a, v) in &writes[stic_log.len()..] {
+                        stic_log.push((
+                            bus.total_cycles - frame_start_cyc,
+                            bus.in_vblank,
+                            bus.stic.is_display_active(),
+                            a,
+                            v,
+                        ));
+                    }
+                }
+            });
+            console.bus.port_writes = None;
+            println!(
+                "f={f:3} pc=${prev_pc:04X}->${:04X} I={}->{} disp={} b={} cs=[{},{},{},{}]",
+                console.cpu.pc(),
+                u8::from(prev_i),
+                u8::from(console.cpu.flag_i),
+                u8::from(console.bus.stic.is_display_active()),
+                console.bus.stic.regs[0x2C],
+                console.bus.stic.regs[0x28],
+                console.bus.stic.regs[0x29],
+                console.bus.stic.regs[0x2A],
+                console.bus.stic.regs[0x2B],
+            );
+            for (c, pc, vb) in cart_entries {
+                println!("    CART cyc={c:5} vb={} pc=${pc:04X}", u8::from(vb));
+            }
+            for (c, vb, act, a, v) in stic_log {
+                if (0x0020..=0x0032).contains(&a) {
+                    println!(
+                        "    STIC cyc={c:5} vb={} act={} ${a:04X} <- ${v:04X}",
+                        u8::from(vb),
+                        u8::from(act)
+                    );
+                }
+            }
+        } else {
+            console.run_frame(Input::default());
+        }
+        if out_wav.is_some() {
+            wav.extend_from_slice(console.audio_samples());
+        }
+    }
+    if let Err(e) = write_single_png(&out_png, console.framebuffer()) {
+        eprintln!("failed to write {}: {e}", out_png.display());
+        return ExitCode::FAILURE;
+    }
+    if let Some(ref wpath) = out_wav
+        && let Err(e) = write_wav(wpath, &wav, AUDIO_RATE)
+    {
+        eprintln!("failed to write {}: {e}", wpath.display());
+        return ExitCode::FAILURE;
+    }
+    let isr = console.bus.peek(0x0100) | (console.bus.peek(0x0101) << 8);
+    println!(
+        "disp={} colors={} rms={:.4} pc=${:04X} isr=${:04X} fg_bg={} border={} cs=[{},{},{},{}] ext={} delay=({},{})",
+        u8::from(console.bus.stic.is_display_active()),
+        distinct_colors(console.framebuffer()),
+        audio_rms(&wav),
+        console.cpu.pc(),
+        isr,
+        u8::from(console.bus.stic.fg_bg_mode),
+        console.bus.stic.regs[0x2C],
+        console.bus.stic.regs[0x28],
+        console.bus.stic.regs[0x29],
+        console.bus.stic.regs[0x2A],
+        console.bus.stic.regs[0x2B],
+        console.bus.stic.regs[0x32],
+        console.bus.stic.regs[0x30],
+        console.bus.stic.regs[0x31],
+    );
+    ExitCode::SUCCESS
+}
+
+/// Scans an entire ROM library comparing original GROM vs our built-in GROM (both running on the
+/// same EXEC), ranking which upper GROM cards (`96..=255`) are displayed most often across games
+/// and cause the largest visual differences without reading or printing any proprietary GROM bytes.
+///
+/// Usage:
+/// `ivemu-dev fw-grom <rom_dir> --firmware <exec.bin> --grom <grom.bin> [--frames 450] [--jobs 8]`
+pub fn cmd_fw_grom(args: &[String]) -> ExitCode {
+    let mut dir: Option<PathBuf> = None;
+    let mut fw_path: Option<PathBuf> = None;
+    let mut grom_path: Option<PathBuf> = None;
+    let mut frames: usize = 450;
+    let mut jobs: usize = 8;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--firmware" => {
+                i += 1;
+                fw_path = args.get(i).map(PathBuf::from);
+            }
+            "--grom" => {
+                i += 1;
+                grom_path = args.get(i).map(PathBuf::from);
+            }
+            "--frames" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    frames = v;
+                }
+            }
+            "--jobs" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    jobs = v.max(1);
+                }
+            }
+            other if !other.starts_with('-') && dir.is_none() => {
+                dir = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(dir), Some(fw_path), Some(grom_path)) = (dir, fw_path, grom_path) else {
+        eprintln!(
+            "usage: ivemu-dev fw-grom <rom_dir> --firmware <exec.bin> --grom <grom.bin> [--frames 450] [--jobs 8]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let Ok(exec_rom) = load_exec_rom(&fw_path) else {
+        eprintln!("failed to load EXEC");
+        return ExitCode::FAILURE;
+    };
+    let Ok(grom) = load_grom(&grom_path) else {
+        eprintln!("failed to load GROM");
+        return ExitCode::FAILURE;
+    };
+    let builtin_grom = ivemu_core::grom::build_grom();
+    let mut card_hamming = [0u32; 256];
+    for c in 0..256usize {
+        let mut diff_bits = 0u32;
+        for row in 0..8 {
+            diff_bits += (grom[c * 8 + row] ^ builtin_grom[c * 8 + row]).count_ones();
+        }
+        card_hamming[c] = diff_bits;
+    }
+
+    let mut roms: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                !name.contains("[BIOS]")
+                    && matches!(
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("zip" | "int" | "bin" | "rom")
+                    )
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    roms.sort();
+
+    let total = roms.len();
+    eprintln!("Running fw-grom on {total} ROMs ({frames} frames, {jobs} threads)...");
+    let exec_arc = Arc::new(exec_rom);
+    let grom_arc = Arc::new(grom);
+    let queue = Arc::new(Mutex::new(roms.into_iter()));
+    type GromGameEntry = (String, f64, Vec<(u8, u32)>);
+    // Per-game: (name, mean_diff_pct, upper_cards_used)
+    let out: Arc<Mutex<Vec<GromGameEntry>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut handles = Vec::new();
+    for _ in 0..jobs {
+        let q = Arc::clone(&queue);
+        let o = Arc::clone(&out);
+        let ex = Arc::clone(&exec_arc);
+        let gr = Arc::clone(&grom_arc);
+        handles.push(thread::spawn(move || {
+            loop {
+                let next = { q.lock().unwrap().next() };
+                let Some(path) = next else { break };
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+                let Ok(bytes) = fs::read(&path) else { continue };
+                let Ok(mut a) = Console::load(&bytes, &Settings::standard()) else { continue };
+                let Ok(mut b) = Console::load(&bytes, &Settings::standard()) else { continue };
+                a.bus.install_external_firmware(Box::new(**ex), Some(Box::new(**gr)));
+                b.bus.install_external_firmware(Box::new(**ex), None); // built-in GROM!
+
+                let mut card_hits = [0u32; 256];
+                let mut diff_sum = 0.0f64;
+                let mut diff_cnt = 0usize;
+                for f in 0..frames {
+                    let inp = sweep_input(f);
+                    a.run_frame(inp);
+                    b.run_frame(inp);
+                    if f >= 60 && f % 30 == 0 && a.bus.stic.is_display_active() {
+                        diff_sum += pixel_diff_pct(a.framebuffer(), b.framebuffer());
+                        diff_cnt += 1;
+                        let fg_bg = a.bus.stic.fg_bg_mode;
+                        for &w in &a.bus.system_ram[..240] {
+                            let is_gram = (w & 0x0800) != 0;
+                            let colored_sq = !fg_bg && !is_gram && (w & 0x1000) != 0;
+                            if !is_gram && !colored_sq {
+                                let card = if fg_bg {
+                                    ((w >> 3) & 0x3F) as usize
+                                } else {
+                                    ((w >> 3) & 0xFF) as usize
+                                };
+                                if card >= 96 {
+                                    card_hits[card] += 1;
+                                }
+                            }
+                        }
+                        for m in 0..8 {
+                            let xr = a.bus.stic.regs[m];
+                            let ar = a.bus.stic.regs[16 + m];
+                            if (xr & 0xFF) != 0 && (xr & 0x0200) != 0 && (ar & 0x0800) == 0 {
+                                let card = ((ar >> 3) & 0xFF) as usize;
+                                if card >= 96 {
+                                    card_hits[card] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mean = if diff_cnt > 0 { diff_sum / diff_cnt as f64 } else { 0.0 };
+                let used: Vec<(u8, u32)> = card_hits
+                    .iter()
+                    .enumerate()
+                    .filter(|&(c, &h)| c >= 96 && h > 0)
+                    .map(|(c, &h)| (c as u8, h))
+                    .collect();
+                o.lock().unwrap().push((name, mean, used));
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut games = out.lock().unwrap();
+    games.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut card_games = [0usize; 256];
+    let mut card_total_hits = [0u64; 256];
+    let mut card_example: Vec<String> = vec![String::new(); 256];
+    for (name, _, used) in games.iter() {
+        for &(c, h) in used {
+            let ci = usize::from(c);
+            card_games[ci] += 1;
+            card_total_hits[ci] += u64::from(h);
+            if card_example[ci].is_empty() {
+                card_example[ci] = name.clone();
+            }
+        }
+    }
+
+    let mut ranked_cards: Vec<(u8, usize, u64, u32)> = (96..=255u8)
+        .filter(|&c| card_games[usize::from(c)] > 0 && card_hamming[usize::from(c)] > 0)
+        .map(|c| {
+            let ci = usize::from(c);
+            (c, card_games[ci], card_total_hits[ci], card_hamming[ci])
+        })
+        .collect();
+    ranked_cards.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+    println!(
+        "\n=== Top upper GROM cards (96..255) differing from original GROM ({} used) ===",
+        ranked_cards.len()
+    );
+    for (c, ng, hits, ham) in ranked_cards.iter().take(40) {
+        println!(
+            "  card {c:3}  games={ng:3}  tile_hits={hits:6}  bit_diff={ham:2}/64  e.g. {}",
+            card_example[usize::from(*c)]
+        );
+    }
+
+    println!("\n=== Top games affected by built-in GROM (real EXEC on both sides) ===");
+    for (name, diff, used) in games.iter().take(25) {
+        let upper: Vec<String> = used
+            .iter()
+            .filter(|(c, _)| card_hamming[usize::from(*c)] > 0)
+            .take(8)
+            .map(|(c, _)| format!("{c}"))
+            .collect();
+        println!("  diff={diff:5.2}%  upper=[{}]  {name}", upper.join(","));
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {

@@ -40,6 +40,10 @@ fn main() -> ExitCode {
         "fw-sweep" => compare::cmd_fw_sweep(&args[1..]),
         #[cfg(feature = "firmware")]
         "fw-diff" => compare::cmd_fw_diff(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "fw-grom" => compare::cmd_fw_grom(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "fw-snap" => compare::cmd_fw_snap(&args[1..]),
         _ => {
             usage();
             ExitCode::FAILURE
@@ -154,7 +158,7 @@ fn cmd_survey(args: &[String]) -> ExitCode {
 
         for f in 0..frames {
             console.run_frame(script_input(f));
-            if console.bus.stic.display_enabled {
+            if console.bus.stic.is_display_active() {
                 saw_display = true;
             }
             if f == 15 || f == 45 || f == 100 || f == 180 || f == frames - 1 {
@@ -272,10 +276,29 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         console.cpu.sp(),
         console.cpu.flag_i,
         console.bus.exec_state.phase,
-        console.bus.stic.display_enabled,
+        console.bus.stic.is_display_active(),
         distinct_colors(console.framebuffer())
     );
     if args.iter().any(|a| a == "--backtab") {
+        let s = &console.bus.stic;
+        println!(
+            "STIC: fg_bg={} border={} delay=({},{}) ext={} cs={:?}",
+            s.fg_bg_mode,
+            s.regs[0x2C],
+            s.regs[0x30],
+            s.regs[0x31],
+            s.regs[0x32],
+            &s.regs[0x28..0x2C]
+        );
+        for m in 0..8 {
+            println!(
+                "  MOB{m}: X={:04X} Y={:04X} A={:04X} C={:04X}",
+                s.regs[m],
+                s.regs[8 + m],
+                s.regs[16 + m],
+                s.regs[24 + m]
+            );
+        }
         println!("BACKTAB (20x12, G=GROM card, R=GRAM card):");
         for row in 0..12usize {
             print!("  r{row:02}:");

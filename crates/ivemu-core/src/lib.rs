@@ -108,12 +108,21 @@ impl Console {
         self.bus.sync_input();
 
         let frame_cycles = self.bus.stic.region.cycles_per_frame();
+        let vblank1_cycles = self.bus.stic.region.vblank1_cycles();
         let vblank_cycles = self.bus.stic.region.vblank_cycles();
 
-        // Phase 1: VBlank window (SR1/INTRM asserted, STIC & GRAM/GROM accessible).
+        // Phase 1a: VBlank Period 1 (SR1/INTRM asserted, STIC registers & GRAM/GROM accessible).
+        self.bus.in_vblank1 = true;
         self.bus.in_vblank = true;
         self.bus.stic.start_vblank();
         let mut elapsed: u32 = 0;
+        while elapsed < vblank1_cycles {
+            let cyc = self.step_one();
+            elapsed += cyc;
+        }
+        self.bus.in_vblank1 = false;
+
+        // Phase 1b: VBlank Period 2 (STIC registers locked; GRAM/GROM & SR1 still open).
         while elapsed < vblank_cycles {
             let cyc = self.step_one();
             elapsed += cyc;
@@ -140,11 +149,20 @@ impl Console {
         self.bus.sync_input();
 
         let frame_cycles = self.bus.stic.region.cycles_per_frame();
+        let vblank1_cycles = self.bus.stic.region.vblank1_cycles();
         let vblank_cycles = self.bus.stic.region.vblank_cycles();
 
+        self.bus.in_vblank1 = true;
         self.bus.in_vblank = true;
         self.bus.stic.start_vblank();
         let mut elapsed: u32 = 0;
+        while elapsed < vblank1_cycles {
+            hook(&self.cpu, &self.bus);
+            let cyc = self.step_one();
+            elapsed += cyc;
+        }
+        self.bus.in_vblank1 = false;
+
         while elapsed < vblank_cycles {
             hook(&self.cpu, &self.bus);
             let cyc = self.step_one();
@@ -182,6 +200,7 @@ impl Console {
         self.bus.clear_audio();
         self.bus.input = input;
         self.bus.sync_input();
+        self.bus.in_vblank1 = true;
         self.bus.in_vblank = true;
         self.bus.stic.start_vblank();
         let start = self.bus.total_cycles;
@@ -194,6 +213,11 @@ impl Console {
     /// out of VBlank once `total_cycles >= vblank_end`. Returns `true` if a hardware VBlank
     /// interrupt was taken on this step.
     pub fn step_in_frame(&mut self, vblank_end: u64) -> bool {
+        let vblank2_len =
+            u64::from(self.bus.stic.region.vblank_cycles() - self.bus.stic.region.vblank1_cycles());
+        if self.bus.in_vblank1 && self.bus.total_cycles >= vblank_end.saturating_sub(vblank2_len) {
+            self.bus.in_vblank1 = false;
+        }
         if self.bus.in_vblank && self.bus.total_cycles >= vblank_end {
             self.bus.stic.end_vblank();
             self.bus.in_vblank = false;
@@ -205,6 +229,7 @@ impl Console {
 
     /// Finishes a frame started by [`Console::begin_frame`], rendering the STIC framebuffer.
     pub fn end_frame(&mut self) {
+        self.bus.in_vblank1 = false;
         if self.bus.in_vblank {
             self.bus.stic.end_vblank();
             self.bus.in_vblank = false;
@@ -825,6 +850,7 @@ mod tests {
         c.bus.system_ram[0x011E] = 0x5080;
         c.bus.system_ram[0x011F] = 0x7000;
         c.bus.system_ram[0x0120] = 0x3000;
+        c.bus.in_vblank1 = true;
         c.bus.in_vblank = true;
         c.cpu.r[1] = 2; // MOBs 0..4 via $1154
         c.cpu.r[5] = 0x503A;

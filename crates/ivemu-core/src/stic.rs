@@ -64,8 +64,18 @@ impl Region {
         }
     }
 
-    /// Approximate VBlank window (cycles from frame start during which STIC/GRAM/GROM are
-    /// accessible to the CPU).
+    /// VBlank Period 1 window (cycles from frame start during which STIC registers
+    /// `$0000`–`$003F` are accessible to the CPU, even when the display is blanked).
+    #[must_use]
+    pub const fn vblank1_cycles(self) -> u32 {
+        match self {
+            Self::Ntsc => 2_900,
+            Self::Pal => 3_600,
+        }
+    }
+
+    /// Full VBlank window (VBlank Period 1 + Period 2, cycles from frame start during which
+    /// `SR1` is asserted and GRAM/GROM are accessible to the CPU while display is active).
     #[must_use]
     pub const fn vblank_cycles(self) -> u32 {
         match self {
@@ -142,18 +152,18 @@ impl Stic {
         &self.framebuffer
     }
 
-    /// Called at the start of VBlank (frame cycle 0): asserts `SR1` (`INTRM`) and clears the
-    /// per-frame display-enable handshake latch.
+    /// Called at the start of VBlank (frame cycle 0): asserts `SR1` (`INTRM`).
     pub fn start_vblank(&mut self) {
         self.irq_pending = true;
-        self.display_enabled = false;
     }
 
-    /// Latches STIC display registers at the end of VBlank and clears any unacknowledged `SR1`.
+    /// Latches STIC display registers at the end of VBlank, consumes the `$0020` display-enable
+    /// handshake latch for this frame, and clears any unacknowledged `SR1`.
     pub fn end_vblank(&mut self) {
         self.irq_pending = false;
         self.latched_regs = self.regs;
         self.latched_display_enabled = self.display_enabled;
+        self.display_enabled = false;
         self.latched_fg_bg_mode = self.fg_bg_mode;
     }
 
@@ -651,5 +661,26 @@ mod tests {
         let p_ship = ((BORDER_Y_OUT + 188) * WIDTH + ship_x) * 4;
         assert_eq!(&stic.framebuffer()[p_ship..p_ship + 4], &palette::rgba(6));
         assert_eq!(stic.regs[0x18 + 6] & 0x0200, 0, "MOB6 should not hit bottom border");
+    }
+
+    #[test]
+    fn display_enable_written_while_blanked_persists_into_next_vblank_latch() {
+        let mut stic = Stic::new(Region::Ntsc);
+        // Frame 0 ends blanked.
+        stic.start_vblank();
+        stic.end_vblank();
+        assert!(!stic.is_display_active());
+
+        // Writing $0020 while blanked (outside VBlank) must survive start_vblank() and latch
+        // active at Frame 1's end_vblank().
+        stic.write(0x20, 0x0088, true);
+        stic.start_vblank();
+        stic.end_vblank();
+        assert!(stic.is_display_active());
+
+        // Without another $0020 write during Frame 2 VBlank, Frame 2 becomes blanked again.
+        stic.start_vblank();
+        stic.end_vblank();
+        assert!(!stic.is_display_active());
     }
 }

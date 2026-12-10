@@ -322,7 +322,10 @@ impl Cartridge {
         type PcbCandidate<'a> = (&'a str, &'a [(usize, u16, usize)]);
         // Candidate PCB layouts: (name, list of (file_word_offset, cpu_addr, max_words)).
         let candidates: &[PcbCandidate<'_>] = if len <= 4096 {
-            &[("4K Mattel ($5000)", &[(0x0000, 0x5000, 0x1000)])]
+            &[
+                ("4K Mattel ($5000)", &[(0x0000, 0x5000, 0x1000)]),
+                ("4K ($7000-$7FFF)", &[(0x0000, 0x7000, 0x1000)]),
+            ]
         } else if len <= 6144 {
             &[
                 ("6K Linear ($5000-$67FF)", &[(0x0000, 0x5000, 0x1800)]),
@@ -338,6 +341,10 @@ impl Cartridge {
                     &[(0x0000, 0x5000, 0x1000), (0x1000, 0x7000, 0x1000)],
                 ),
                 (
+                    "8K Diagnostic ($7000, $5000)",
+                    &[(0x0000, 0x7000, 0x1000), (0x1000, 0x5000, 0x1000)],
+                ),
+                (
                     "8K Atarisoft ($D000, $7000)",
                     &[(0x0000, 0xD000, 0x1000), (0x1000, 0x7000, 0x1000)],
                 ),
@@ -349,6 +356,10 @@ impl Cartridge {
                 (
                     "12K Mattel ($5000-$6FFF, $D000-$DFFF)",
                     &[(0x0000, 0x5000, 0x2000), (0x2000, 0xD000, 0x1000)],
+                ),
+                (
+                    "12K ($5000-$6FFF, $8000-$8FFF)",
+                    &[(0x0000, 0x5000, 0x2000), (0x2000, 0x8000, 0x1000)],
                 ),
                 (
                     "12K ($5000-$6FFF, $9000-$9FFF)",
@@ -425,6 +436,10 @@ impl Cartridge {
                         (0x4000, 0xD000, 0x1000),
                         (0x5000, 0xF000, 0x1000),
                     ],
+                ),
+                (
+                    "24K ($5000-$6FFF, $D000-$FFFF, $9000-$9FFF)",
+                    &[(0x0000, 0x5000, 0x2000), (0x2000, 0xD000, 0x3000), (0x5000, 0x9000, 0x1000)],
                 ),
             ]
         };
@@ -643,6 +658,7 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
     }
 
     // Check EXEC cartridge header at $5000: all 6 bidecle pointers ($5000..$500B).
+    let mut has_valid_5000_title = false;
     if mapped[0x50] {
         for &(hdr_addr, weight) in &[
             (0x5000usize, 15i64), // MOB pic base
@@ -669,8 +685,16 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
             let c1 = img[title + 1] & 0xFF;
             if (70..=110).contains(&yr) && (c1 == 0 || (0x20..=0x7E).contains(&c1)) {
                 score += 50;
+                has_valid_5000_title = true;
             }
         }
+    }
+
+    // Real EXEC jumps directly to $7000 before checking $5000 whenever $7000 is mapped. A ROM with
+    // a valid Mattel $5000 title header must not accidentally map non-boot data (such as speech or
+    // graphics banks) at $7000 unless $7000 genuinely begins with a direct-boot `DIS` sequence.
+    if has_valid_5000_title && mapped[0x70] && (img[0x7000] & 0x03FF) != 0x0003 {
+        score -= 150;
     }
 
     // Scan all mapped ROM words for CP1610 3-word J/JSR (0x0004) targets and `SDBD; MVII`
@@ -761,5 +785,57 @@ mod tests {
         assert_eq!(cart.read(0x5000), Some(0));
         assert_eq!(cart.read(0x50FF), Some(255));
         assert_eq!(cart.read(0x6000), None);
+    }
+
+    #[test]
+    fn pcb_inference_maps_7000_diag_8000_ecs_and_avoids_false_7000_on_mattel_carts() {
+        // 4K diagnostic ROM jumping inside $7000-$7FFF maps at $7000.
+        let mut diag = vec![0u16; 4096];
+        for i in 0..10 {
+            diag[i * 3] = 0x0004;
+            diag[i * 3 + 1] = 0x0170;
+            diag[i * 3 + 2] = 0x0010;
+        }
+        let diag_bytes: Vec<u8> = diag.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let diag_cart = Cartridge::load(&diag_bytes).unwrap();
+        assert!(diag_cart.is_mapped(0x7000));
+        assert!(!diag_cart.is_mapped(0x5000));
+
+        // 12K ROM with valid Mattel $5000 title header and $8000 calls in chunk 2 maps $8000.
+        let mut ecs12 = vec![0u16; 12288];
+        ecs12[0x0004] = 0x20;
+        ecs12[0x0005] = 0x50;
+        ecs12[0x000A] = 0x30;
+        ecs12[0x000B] = 0x50;
+        ecs12[0x0030] = 82; // 1982
+        ecs12[0x0031] = u16::from(b'M');
+        for i in 0..12 {
+            ecs12[0x2000 + i * 3] = 0x0004;
+            ecs12[0x2000 + i * 3 + 1] = 0x0180;
+            ecs12[0x2000 + i * 3 + 2] = 0x0010;
+        }
+        let ecs12_bytes: Vec<u8> = ecs12.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let ecs12_cart = Cartridge::load(&ecs12_bytes).unwrap();
+        assert!(ecs12_cart.is_mapped(0x5000));
+        assert!(ecs12_cart.is_mapped(0x8000));
+        assert!(!ecs12_cart.is_mapped(0x7000));
+
+        // 12K Mattel ROM whose speech data chunk has stray $7000 jump-like words stays on $D000.
+        let mut mattel12 = vec![0u16; 12288];
+        mattel12[0x0004] = 0x20;
+        mattel12[0x0005] = 0x50;
+        mattel12[0x000A] = 0x30;
+        mattel12[0x000B] = 0x50;
+        mattel12[0x0030] = 82; // 1982
+        mattel12[0x0031] = u16::from(b'B');
+        for i in 0..4 {
+            mattel12[0x0100 + i * 3] = 0x0004;
+            mattel12[0x0100 + i * 3 + 1] = 0x0170;
+            mattel12[0x0100 + i * 3 + 2] = 0x0010;
+        }
+        let mattel12_bytes: Vec<u8> = mattel12.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mattel12_cart = Cartridge::load(&mattel12_bytes).unwrap();
+        assert!(mattel12_cart.is_mapped(0xD000));
+        assert!(!mattel12_cart.is_mapped(0x7000));
     }
 }
