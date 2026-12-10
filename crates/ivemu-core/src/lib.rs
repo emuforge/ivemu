@@ -1244,4 +1244,64 @@ mod tests {
             c.cpu.sp()
         );
     }
+
+    #[test]
+    fn exec_vblank_clears_stale_collision_latches_for_hidden_objects() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52; // mob_pic_base = $5200
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+
+        words[0x0040] = 0x00AF; // MAIN: JR R5
+
+        // $5070 border callback: increment $016B, return JR R5.
+        words[0x0070] = 0x0280; // MVI $016B, R0
+        words[0x0071] = 0x016B;
+        words[0x0072] = 0x0008; // INCR R0
+        words[0x0073] = 0x0240; // MVO R0, $016B
+        words[0x0074] = 0x016B;
+        words[0x0075] = 0x00AF; // JR R5
+
+        // $5100 descriptor with border callback $5070 at desc+0.
+        words[0x0100] = 0x0070;
+        words[0x0101] = 0x0050;
+        words[0x0104] = 0x0001;
+        for i in 0..16 {
+            words[0x0200 + i] = 0x00FF;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        let mut act = Input::default();
+        act.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { act } else { Input::default() });
+        }
+
+        // Hidden OBJ 0 (attr/X non-zero, desc == 0) with a stale STIC border collision bit.
+        let b = 0x011D;
+        c.bus.system_ram[b] = 0x9852;
+        c.bus.system_ram[b + 1] = 0x0000;
+        c.bus.system_ram[b + 2] = 0x5400;
+        c.bus.system_ram[b + 3] = 0x0A00;
+        c.bus.stic.regs[0x18] = 0x0200;
+
+        // Run 2 frames while hidden: VBlank must clear regs[0x18] without firing $5070.
+        c.run_frame(Input::default());
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.stic.regs[0x18], 0);
+        assert_eq!(c.bus.scratch_ram[0x6B], 0);
+
+        // Re-enable OBJ 0 safely inside the playfield: stale border callback must NOT fire.
+        c.bus.system_ram[b + 1] = 0x5100;
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x6B], 0);
+    }
 }

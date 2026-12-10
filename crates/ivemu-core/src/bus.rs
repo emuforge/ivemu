@@ -411,7 +411,7 @@ impl Bus {
                     cpu.flag_i = true;
                     cpu.interruptible = true;
                     Some(24)
-                } else if let Some((cb, r0, r1, r2, r3)) = self.exec_state.pop_pending_obj_cb() {
+                } else if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
                     cpu.r[0] = r0;
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
@@ -448,7 +448,7 @@ impl Bus {
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
                     cpu.interruptible = true;
-                } else if let Some((cb, r0, r1, r2, r3)) = self.exec_state.pop_pending_obj_cb() {
+                } else if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
                     cpu.r[0] = r0;
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
@@ -2494,8 +2494,10 @@ impl Bus {
                                 }
                             }
                         }
-                        self.stic.regs[0x18 + m] = 0;
                     }
+                }
+                if !via_bus && has_mob_pics {
+                    self.stic.regs[0x18 + m] = 0;
                 }
 
                 let (x_reg, y_reg, a_reg) = if use_exec_gram {
@@ -2586,12 +2588,28 @@ impl Bus {
                 self.write(8 + m as u16, 0);
                 self.write(16 + m as u16, 0);
                 self.write(24 + m as u16, 0);
-            } else if use_exec_gram {
-                // Hide EXEC-managed objects whose coordinates were cleared to (0, 0) (e.g.
-                // BurgerTime pepper cloud expiry via `$6A1C`), without disturbing non-EXEC games.
-                self.stic.write(m as u16, 0, true);
+            } else if has_mob_pics {
+                // Hide disabled/zeroed EXEC-managed objects and always clear their STIC collision
+                // latches during VBlank so stale collisions never fire when an object is re-enabled
+                // later (e.g. Q*bert reappearing on the top cube after riding a flying disc).
+                if use_exec_gram || desc == 0 {
+                    self.stic.write(m as u16, 0, true);
+                }
+                self.stic.regs[0x18 + m] = 0;
             }
         }
+    }
+
+    /// Pops the next queued EXEC object callback whose owner object (`r0`) is still active
+    /// (`[base + 1] != 0`), skipping objects deactivated by an earlier callback on the same frame.
+    fn pop_active_obj_cb(&mut self) -> Option<(u16, u16, u16, u16, u16)> {
+        while let Some(ev) = self.exec_state.pop_pending_obj_cb() {
+            let m = usize::from(ev.1);
+            if m < 8 && self.system_ram[0x011D + m * 8 + 1] != 0 {
+                return Some(ev);
+            }
+        }
+        None
     }
 
     /// Writes a NUL-terminated ASCII string at `R1` to BACKTAB starting at `R4` with attribute

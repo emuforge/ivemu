@@ -281,6 +281,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     };
     let mut frames: usize = 150;
     let mut script_spec: Option<String> = None;
+    let mut state_path: Option<String> = None;
     let mut trace_play = false;
     let mut i = 1;
     while i < args.len() {
@@ -294,6 +295,10 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             "--script" => {
                 i += 1;
                 script_spec = args.get(i).cloned();
+            }
+            "--state" => {
+                i += 1;
+                state_path = args.get(i).cloned();
             }
             "--trace-play" => {
                 trace_play = true;
@@ -321,12 +326,26 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(ref spath) = state_path {
+        let sbytes = match fs::read(spath) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("read state failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = console.load_state(&sbytes) {
+            eprintln!("load_state failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("Loaded savestate: {spath}");
+    }
     println!(
         "Layout: {} ({} words)",
         console.cartridge().layout_name(),
         console.cartridge().rom_words()
     );
-    let mut prev_state = (0u16, 0u8, 0u16);
+    let mut prev_state = (0u16, 0u8, 0u16, 0u16);
     let mut prev_mob0 = (0u16, 0u16);
     for f in 0..frames {
         let inp = if let Some(ref spec) = script_spec {
@@ -339,19 +358,21 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             let tbl = console.bus.system_ram[0x015D];
             let s76 = console.bus.scratch_ram[0x76];
             let s73 = console.bus.scratch_ram[0x73];
+            let obj0_attr = console.bus.system_ram[0x011D];
             let isr_v = u16::from(console.bus.scratch_ram[0])
                 | (u16::from(console.bus.scratch_ram[1]) << 8);
-            let cur = (tbl, s76, isr_v);
+            let cur = (tbl, s76, isr_v, obj0_attr);
             let sp = console.cpu.sp();
             let m0x = console.bus.stic.regs[0] & 0xFF;
             let m0y = console.bus.stic.regs[8] & 0x7F;
             let jumped = m0x.abs_diff(prev_mob0.0) > 6 || m0y.abs_diff(prev_mob0.1) > 6;
             if cur != prev_state || jumped || !(0x02F0..=0x0318).contains(&sp) || f % 60 == 0 {
                 let lives = (console.bus.system_ram[11 * 20] >> 3) & 0xFF;
-                let m3x = console.bus.stic.regs[3] & 0xFF;
-                let m3y = console.bus.stic.regs[11] & 0x7F;
+                let sbe = console.bus.scratch_ram[0xBE];
+                let sbc = console.bus.scratch_ram[0xBC];
+                let se1 = console.bus.scratch_ram[0xE1];
                 println!(
-                    "  f={f:4} PC=${:04X} SP=${sp:04X} isr=${isr_v:04X} $035D=${tbl:04X} $0176=${s76:02X} $0173=${s73:02X} lives={lives} M0=({m0x:3},{m0y:3}) M3=({m3x:3},{m3y:3})",
+                    "  f={f:4} PC=${:04X} SP=${sp:04X} $031D=${obj0_attr:04X} $01BE=${sbe:02X} $01BC=${sbc:02X} $01E1=${se1:02X} $0173=${s73:02X} lives={lives} M0=({m0x:3},{m0y:3})",
                     console.cpu.pc(),
                 );
                 prev_state = cur;
