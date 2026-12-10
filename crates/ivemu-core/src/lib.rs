@@ -641,10 +641,60 @@ mod tests {
     }
 
     #[test]
+    fn exec_sound_sfx_envelope_enable_sweep_and_2cf_silence() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x30;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x14;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0014] = 82;
+        words[0x0015] = u16::from(b'F');
+        words[0x0016] = 0;
+        words[0x0017] = 0x02FD;
+        words[0x0018] = 0x0003;
+        words[0x0019] = 0x00AF;
+        words[0x0030] = 0x00AF;
+
+        // Frogger-style SFX script at $5100:
+        //   389 (R8=$38), 3B7 (R11..R13=$30), 3CC 222 (R3=$22, R7=$F2), 28B (R10=$0A),
+        //   001 104 ($4B=$41 tone A sweep), 08F 001 (wait 2 frames), 2CF (end + silence PSG).
+        let sfx: [u16; 10] = [0x389, 0x3B7, 0x3CC, 0x222, 0x28B, 0x001, 0x104, 0x08F, 0x001, 0x2CF];
+        words[0x0100..0x0100 + sfx.len()].copy_from_slice(&sfx);
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        c.bus.exec_start_sfx(0x5100, 0x80, 0, true);
+        c.bus.tick_exec_sound(); // startup delay
+        c.bus.tick_exec_sound(); // executes up to 08F 001 (wait 2)
+        assert_eq!(c.bus.psg.read(3), 0x22);
+        assert_eq!(c.bus.psg.read(7), 0xF2);
+        assert_eq!(c.bus.psg.read(10), 0x0A);
+        assert_eq!(c.bus.psg.read(11), 0x30);
+        assert_eq!(c.bus.psg.read(12), 0x30);
+        assert_eq!(c.bus.psg.read(13), 0x30);
+        assert_eq!(c.bus.scratch_ram[0x4B], 0x41);
+
+        c.bus.tick_exec_sound(); // wait countdown 2->1, sweeps R0 += $41
+        assert_eq!(c.bus.psg.read(0), 0x41);
+        c.bus.tick_exec_sound(); // wait expires -> executes 2CF (end + silence PSG)
+        assert_eq!(c.bus.psg.read(11), 0x00);
+        assert_eq!(c.bus.psg.read(12), 0x00);
+        assert_eq!(c.bus.psg.read(13), 0x00);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x00);
+    }
+
+    #[test]
     fn exec_music_12tet_and_start_music_preserve_modulation_vars() {
         assert_eq!(exec_sound::note_to_psg_period(6), 0x025D);
         assert_eq!(exec_sound::note_to_psg_period(11), 0x01C5);
-        assert_eq!(exec_sound::note_to_psg_period(18), 0x012F);
+        assert_eq!(exec_sound::note_to_psg_period(14), 0x017D);
+        assert_eq!(exec_sound::note_to_psg_period(16), 0x0153);
+        assert_eq!(exec_sound::note_to_psg_period(18), 0x012E);
+        assert_eq!(exec_sound::note_to_psg_period(19), 0x011D);
+        assert_eq!(exec_sound::note_to_psg_period(21), 0x00FE);
 
         let rom = minimal_takeover_cart();
         let mut c = Console::load(&rom, &Settings::standard()).unwrap();

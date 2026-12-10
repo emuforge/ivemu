@@ -197,7 +197,8 @@ impl Bus {
             }
             SOUND_CHIME_PTR => {
                 // Built-in 3-chord decaying chime ($1EBD / $1EC4), synthesized from observed
-                // Carnival/Auto Racing/Royal Dealer PSG output (R0=$18, R1=$30, R2=$60, R3=$33).
+                // Frogger/Carnival/Auto Racing/Royal Dealer PSG output (R0=$18, R1=$30, R2=$60,
+                // R3=$33, R10=$08 sawtooth for 30 frames, then silenced).
                 self.write_psg(0, 0x18);
                 self.write_psg(1, 0x30);
                 self.write_psg(2, 0x60);
@@ -212,8 +213,8 @@ impl Bus {
                 self.write_psg(11, 0x30);
                 self.write_psg(12, 0x30);
                 self.write_psg(13, 0x30);
-                self.scratch_ram[0x4A] = 28;
-                self.system_ram[0x015F] = SOUND_IDLE_PTR;
+                self.scratch_ram[0x4A] = 30;
+                self.system_ram[0x015F] = SOUND_STOP_PSG_PTR;
                 return;
             }
             SOUND_BEEP_PTR => {
@@ -311,10 +312,14 @@ impl Bus {
                     }
                 }
                 // Set tone vibrato / sweep delta (0x1): 2-word command.
+                // `next & 3` selects channel (0=$014B Tone A sweep, 2=$014E Tone B, 1=$0150 Tone C);
+                // `(next >> 2) & 0xFF` is the signed 8-bit delta (verified in Frogger `$5920`:
+                // `001 104` -> `$4B = $41`, sweeping Tone A by `+$41`/frame).
                 0x1 => {
-                    let delta = ((w >> 4) & 0x3F) as u8;
-                    let target = self.cartridge.read(ptr).unwrap_or(0) & 0x03;
+                    let arg = self.cartridge.read(ptr).unwrap_or(0) & 0x03FF;
                     ptr = ptr.wrapping_add(1);
+                    let target = arg & 0x03;
+                    let delta = ((arg >> 2) & 0xFF) as u8;
                     match target {
                         0 => self.scratch_ram[0x4B] = delta,
                         2 => self.scratch_ram[0x4E] = delta,
@@ -333,9 +338,24 @@ impl Bus {
                     let vol = ((w >> 6) & 0x0F) as u8;
                     self.write_psg(11 + ch, vol);
                 }
-                // Loop / jump target bidecle (0x7): 3-word command (skip target setup).
+                // Opcode 0x7: either 1-word envelope channel enable (`w & 0x3F == 0x37`: bits 7,
+                // 8, 9 enable PSG hardware envelope `$30` on channels A, B, C, verified in Frogger
+                // `$591C`/`$5946`) or 3-word loop/jump target bidecle.
                 0x7 => {
-                    ptr = ptr.wrapping_add(2);
+                    if (w & 0x003F) == 0x0037 {
+                        if (w & 0x0080) != 0 {
+                            self.write_psg(11, 0x30);
+                        }
+                        if (w & 0x0100) != 0 {
+                            self.write_psg(12, 0x30);
+                        }
+                        if (w & 0x0200) != 0 {
+                            self.write_psg(13, 0x30);
+                        }
+                        self.write_psg(9, self.psg.read(9).max(1));
+                    } else {
+                        ptr = ptr.wrapping_add(2);
+                    }
                 }
                 // Mixer register R8 (0x9): 1-word command; bits 9..4 = 6-bit mixer byte.
                 0x9 => {
@@ -346,26 +366,30 @@ impl Bus {
                     if (w & 0x003F) == 0x000B {
                         let shape = ((w >> 6) & 0x0F) as u8;
                         self.write_psg(10, shape);
-                        self.write_psg(11, 0x30);
                     } else {
                         let ticks = (((w >> 6) & 0x0F) + 1) as u8;
                         self.scratch_ram[0x4A] = ticks;
                         break;
                     }
                 }
-                // Envelope period R3/R7 (0xC): 2-word command.
+                // Envelope period R3/R7 (0xC): 2-word 16-bit period command.
+                // `R3 = next & 0xFF`; `R7 = (((w >> 4) & 0x3F) << 2) | ((next >> 8) & 0x03)`
+                // (verified in Frogger `$591D`: `3CC 222` -> `R3=$22, R7=$F2`; `$5943`: `00C 180`
+                // -> `R3=$80, R7=$01`).
                 0xC => {
-                    let period = self.cartridge.read(ptr).unwrap_or(0);
+                    let arg = self.cartridge.read(ptr).unwrap_or(0) & 0x03FF;
                     ptr = ptr.wrapping_add(1);
-                    self.write_psg(3, (period & 0xFF) as u8);
-                    self.write_psg(7, ((period >> 8) & 0xFF) as u8);
+                    let lo = (arg & 0xFF) as u8;
+                    let hi = ((((w >> 4) & 0x3F) << 2) | ((arg >> 8) & 0x03)) as u8;
+                    self.write_psg(3, lo);
+                    self.write_psg(7, hi);
                 }
                 // Noise period R9 (0xD): 1-word command; bits 9..5 = 5-bit noise period.
                 0xD => {
                     let noise = ((w >> 5) & 0x1F) as u8;
                     self.write_psg(9, noise.max(1));
                 }
-                // Long wait (0x8F) or End sound (0xCF).
+                // Long wait (0x8F) or End sound (`0x0CF` keep PSG ringing; `0x2CF` silence PSG).
                 0xF => {
                     if (w & 0x00FF) == 0x008F {
                         let dur = (self.cartridge.read(ptr).unwrap_or(0) & 0x00FF) as u8;
@@ -373,8 +397,12 @@ impl Bus {
                         self.scratch_ram[0x4A] = dur.saturating_add(1).max(1);
                         break;
                     } else if (w & 0x00FF) == 0x00CF {
-                        // Do NOT silence PSG on End (0xCF): let hardware envelopes and
-                        // latched sounds ring out naturally (verified in Fathom & Biplanes).
+                        // Bit 9 (`0x2CF`, verified in Frogger `$5924`/`$5949`) silences the PSG;
+                        // `0x0CF` (verified in Fathom & Biplanes) leaves PSG latched so hardware
+                        // envelopes decay naturally.
+                        if (w & 0x0200) != 0 {
+                            self.exec_silence_psg();
+                        }
                         self.scratch_ram[0x46] = 0;
                         self.scratch_ram[0x49] = 0;
                         self.scratch_ram[0x4A] = 0;
@@ -431,23 +459,44 @@ impl Bus {
         self.write_psg(8, 0x38);
         self.write_psg(0, (base_p & 0xFF) as u8);
         self.write_psg(4, ((base_p >> 8) & 0x0F) as u8);
-        self.write_psg(11, 0x0F);
 
-        if mode == 0x06 || mode == 0x0A {
+        if mode == 0x0A {
+            // Mode $0A ($1B95, verified in Frogger): 3-octave chord driven by hardware single-shot
+            // decay envelope (R3=$00, R7=$20, R10=$00 re-triggered per note, R11..R13=$3F).
             let p_b = (base_p >> 1).max(1);
             let p_c = (base_p >> 2).max(1);
             self.write_psg(1, (p_b & 0xFF) as u8);
             self.write_psg(5, ((p_b >> 8) & 0x0F) as u8);
             self.write_psg(2, (p_c & 0xFF) as u8);
             self.write_psg(6, ((p_c >> 8) & 0x0F) as u8);
+            self.write_psg(3, 0x00);
+            self.write_psg(7, 0x20);
+            self.write_psg(10, 0x00);
+            self.write_psg(11, 0x3F);
+            self.write_psg(12, 0x3F);
+            self.write_psg(13, 0x3F);
+        } else if mode == 0x06 {
+            let p_b = (base_p >> 1).max(1);
+            let p_c = (base_p >> 2).max(1);
+            self.write_psg(1, (p_b & 0xFF) as u8);
+            self.write_psg(5, ((p_b >> 8) & 0x0F) as u8);
+            self.write_psg(2, (p_c & 0xFF) as u8);
+            self.write_psg(6, ((p_c >> 8) & 0x0F) as u8);
+            self.write_psg(11, 0x0F);
             self.write_psg(12, 0x0F);
             self.write_psg(13, 0x0F);
+        } else {
+            self.write_psg(11, 0x0F);
         }
 
         let (ticks, next_mode) = match dur_code {
-            0x0A => (10u8, if mode == 0x06 { 0x08 } else { mode }),
-            0x07 => (32u8, mode),
             0x02 => (16u8, mode),
+            0x04 => (4u8, mode),
+            0x05 => (8u8, mode),
+            0x06 => (16u8, mode),
+            0x07 => (32u8, mode),
+            0x08 => (64u8, mode),
+            0x0A => (10u8, if mode == 0x06 { 0x08 } else { mode }),
             d => (((d * 2).clamp(4, 48)) as u8, mode),
         };
         self.scratch_ram[0x48] = ticks;
@@ -456,9 +505,9 @@ impl Bus {
 }
 
 /// Converts a 6-bit EXEC music note index into a 12-bit AY-3-8914 tone period using 12-TET
-/// equal temperament calibrated to observed EXEC output (`note 6 -> $025D`, `11 -> $01C5`,
-/// `18 -> $012E`).
+/// equal temperament calibrated to observed EXEC output (`6 -> $025D`, `11 -> $01C5`,
+/// `14 -> $017D`, `16 -> $0153`, `18 -> $012E`, `19 -> $011D`, `21 -> $00FE`).
 #[must_use]
 pub fn note_to_psg_period(note: u16) -> u16 {
-    (605.0 * 2.0f64.powf((6.0 - f64::from(note)) / 12.0)).round().clamp(8.0, 4095.0) as u16
+    (604.6 * 2.0f64.powf((6.0 - f64::from(note)) / 12.0)).round().clamp(8.0, 4095.0) as u16
 }

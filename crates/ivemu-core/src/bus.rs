@@ -1992,6 +1992,8 @@ impl Bus {
 
         match self.exec_state.phase {
             ExecPhase::TitleScreen => {
+                // Keep EXEC sound/music ticking during title screens (Frogger, Carnival, etc.).
+                self.tick_exec_sound();
                 let left = self.input.left.to_port_byte();
                 let right = self.input.right.to_port_byte();
                 let prev_left = self.exec_state.prev_left;

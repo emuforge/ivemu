@@ -1333,6 +1333,8 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut prev_pc = real.cpu.pc();
     let mut prev_psg = [0u8; 14];
     let mut prev_snd_ptr = 0u16;
+    let mut prev_ours_psg = [0u8; 14];
+    let mut prev_ours_ptr = 0u16;
 
     for f in 0..frames {
         let inp = sweep_input(f);
@@ -1366,25 +1368,47 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
                 }
                 let s = &real.bus.scratch_ram;
                 println!(
-                    "f={f:3} ptr=${snd_ptr:04X} [$46={:02X} $48={:02X} $49={:02X} $4A={:02X} $4B={:02X} $4C={:02X} $4D={:02X} $4E={:02X} $4F={:02X} $50={:02X} $51={:02X} $52={:02X} $53={:02X} $54={:02X}] PSG: {}",
+                    "REAL f={f:3} ptr=${snd_ptr:04X} [$46={:02X} $48={:02X} $49={:02X} $4A={:02X} $4B={:02X} $4E={:02X} $50={:02X} $51={:02X}] PSG: {}",
                     s[0x46],
                     s[0x48],
                     s[0x49],
                     s[0x4A],
                     s[0x4B],
-                    s[0x4C],
-                    s[0x4D],
                     s[0x4E],
-                    s[0x4F],
                     s[0x50],
                     s[0x51],
-                    s[0x52],
-                    s[0x53],
-                    s[0x54],
                     diffs.join(" ")
                 );
                 prev_psg = cur_psg;
                 prev_snd_ptr = snd_ptr;
+            }
+            let mut cur_ours_psg = [0u8; 14];
+            for (r, slot) in cur_ours_psg.iter_mut().enumerate() {
+                *slot = ours.bus.psg.read(r as u8);
+            }
+            let ours_ptr = ours.bus.system_ram[0x015F];
+            if cur_ours_psg != prev_ours_psg || ours_ptr != prev_ours_ptr {
+                let mut diffs = Vec::new();
+                for r in 0..14 {
+                    if cur_ours_psg[r] != prev_ours_psg[r] {
+                        diffs.push(format!("R{r}={:02X}", cur_ours_psg[r]));
+                    }
+                }
+                let s = &ours.bus.scratch_ram;
+                println!(
+                    "OURS f={f:3} ptr=${ours_ptr:04X} [$46={:02X} $48={:02X} $49={:02X} $4A={:02X} $4B={:02X} $4E={:02X} $50={:02X} $51={:02X}] PSG: {}",
+                    s[0x46],
+                    s[0x48],
+                    s[0x49],
+                    s[0x4A],
+                    s[0x4B],
+                    s[0x4E],
+                    s[0x50],
+                    s[0x51],
+                    diffs.join(" ")
+                );
+                prev_ours_psg = cur_ours_psg;
+                prev_ours_ptr = ours_ptr;
             }
         }
 
