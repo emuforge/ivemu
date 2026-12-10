@@ -304,9 +304,12 @@ fn geometric_card(card: u8) -> [u8; 8] {
         157 => [0x66, 0xFF, 0xFF, 0xFF, 0x7E, 0x3C, 0x18, 0x00], // heart
         158 => [0x18, 0x3C, 0x7E, 0xFF, 0x7E, 0x3C, 0x18, 0x00], // diamond
         159 => [0xF0; 8], // left half-block (used by shoreline/border tiles)
-        // 165: left half-block; 205: mid-row horizontal divider line (row 3)
+        // 165: left half-block; 204: top 1-px floor line; 205: mid-row horizontal divider line;
+        // 209: bottom half-block (used by BurgerTime & Lock 'N' Chase `$5008` GRAM scripts).
         165 => [0xF0; 8],
+        204 => [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         205 => [0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00],
+        209 => [0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF],
         // 160..=212: box-drawing / half-quadrant / line permutations (clean deterministic shapes)
         160..=212 => {
             let k = card - 160;

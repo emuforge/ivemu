@@ -1216,6 +1216,9 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut frames: usize = 900;
     let mut shots: Vec<usize> = vec![150, 300, 600, 899];
     let mut builtin_grom_on_ours = false;
+    let mut psg_trace = false;
+    let mut gram_diff = false;
+    let mut mob_diff = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1246,6 +1249,15 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             }
             "--builtin-grom" => {
                 builtin_grom_on_ours = true;
+            }
+            "--psg-trace" => {
+                psg_trace = true;
+            }
+            "--gram-diff" => {
+                gram_diff = true;
+            }
+            "--mob-diff" => {
+                mob_diff = true;
             }
             other if !other.starts_with('-') && rom_path.is_none() => {
                 rom_path = Some(PathBuf::from(other));
@@ -1319,6 +1331,8 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut psg_diff_frames = 0usize;
     let mut real_exec_calls: BTreeMap<u16, u64> = BTreeMap::new();
     let mut prev_pc = real.cpu.pc();
+    let mut prev_psg = [0u8; 14];
+    let mut prev_snd_ptr = 0u16;
 
     for f in 0..frames {
         let inp = sweep_input(f);
@@ -1336,6 +1350,43 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             prev_pc = pc;
         });
         ours.run_frame(inp);
+
+        if psg_trace {
+            let mut cur_psg = [0u8; 14];
+            for (r, slot) in cur_psg.iter_mut().enumerate() {
+                *slot = real.bus.psg.read(r as u8);
+            }
+            let snd_ptr = real.bus.system_ram[0x015F];
+            if cur_psg != prev_psg || snd_ptr != prev_snd_ptr {
+                let mut diffs = Vec::new();
+                for r in 0..14 {
+                    if cur_psg[r] != prev_psg[r] {
+                        diffs.push(format!("R{r}={:02X}", cur_psg[r]));
+                    }
+                }
+                let s = &real.bus.scratch_ram;
+                println!(
+                    "f={f:3} ptr=${snd_ptr:04X} [$46={:02X} $48={:02X} $49={:02X} $4A={:02X} $4B={:02X} $4C={:02X} $4D={:02X} $4E={:02X} $4F={:02X} $50={:02X} $51={:02X} $52={:02X} $53={:02X} $54={:02X}] PSG: {}",
+                    s[0x46],
+                    s[0x48],
+                    s[0x49],
+                    s[0x4A],
+                    s[0x4B],
+                    s[0x4C],
+                    s[0x4D],
+                    s[0x4E],
+                    s[0x4F],
+                    s[0x50],
+                    s[0x51],
+                    s[0x52],
+                    s[0x53],
+                    s[0x54],
+                    diffs.join(" ")
+                );
+                prev_psg = cur_psg;
+                prev_snd_ptr = snd_ptr;
+            }
+        }
 
         real_wav.extend_from_slice(real.audio_samples());
         ours_wav.extend_from_slice(ours.audio_samples());
@@ -1412,6 +1463,48 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
         if (rx, ry, ra) != (ox, oy, oa) {
             println!(
                 "  MOB{m}: real=({rx:04X},{ry:04X},{ra:04X}) ours=({ox:04X},{oy:04X},{oa:04X})"
+            );
+        }
+    }
+
+    if gram_diff {
+        let hdr = ours.bus.exec_state.header;
+        println!(
+            "\nCart header: bg_pic=${:04X} gram_tbl=${:04X} mob_pic=${:04X}",
+            hdr.bg_pic_base, hdr.gram_pic_base, hdr.mob_pic_base
+        );
+        if hdr.gram_pic_base >= 0x4800 && ours.bus.cartridge.is_mapped(hdr.gram_pic_base) {
+            let n = ours.bus.peek(hdr.gram_pic_base) & 0x03FF;
+            print!("GRAM table (n={n}):");
+            for k in 1..=36u16 {
+                let w = ours.bus.peek(hdr.gram_pic_base.wrapping_add(k)) & 0x03FF;
+                print!(" {w:03X}");
+            }
+            println!();
+        }
+        println!("\nDiffering GRAM cards (0..63): real vs ours:");
+        for c in 0..64usize {
+            let r = &real.bus.gram[c * 8..c * 8 + 8];
+            let o = &ours.bus.gram[c * 8..c * 8 + 8];
+            if r != o {
+                println!(
+                    "  card {c:2}: real={:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X} ours={:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], o[0], o[1], o[2], o[3], o[4],
+                    o[5], o[6], o[7]
+                );
+            }
+        }
+    }
+
+    if mob_diff {
+        println!("\nEXEC object records ($031D..$035C): real vs ours:");
+        for m in 0..8usize {
+            let b = 0x011D + m * 8;
+            let r = &real.bus.system_ram[b..b + 8];
+            let o = &ours.bus.system_ram[b..b + 8];
+            println!(
+                "  OBJ{m} real=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X}] ours=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X}]",
+                r[0], r[1], r[2], r[3], r[4], r[5], o[0], o[1], o[2], o[3], o[4], o[5]
             );
         }
     }

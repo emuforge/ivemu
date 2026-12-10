@@ -2137,20 +2137,23 @@ impl Bus {
         }
     }
 
-    /// Executes the cartridge's `$5008` (`gram_pic_base`) GRAM initialization table against its
-    /// `$5006` (`bg_pic_base`) card bitmap pool.
+    /// Executes the cartridge's `$5008` (`gram_pic_base`) or `$1F35` GRAM card-builder table
+    /// against its `$5006` (`bg_pic_base`) bitmap pool, `GROM`, and already-built `GRAM`.
     ///
-    /// Format (verified across Frogger, Astrosmash, BattleTanks, BurgerTime, Lock 'N' Chase,
-    /// Shark! Shark!, Night Stalker, and Space Battle):
+    /// Bit layout (verified against AD&D, BurgerTime, Lock 'N' Chase, Frogger, Astrosmash,
+    /// BattleTanks, Shark! Shark!, and Night Stalker):
     /// - Word 0: total number of GRAM cards `N` (`0..=64`) to populate at `GRAM[0..N]`.
     /// - Stream of 1-word (`cmd & 1 == 0`) or 2-word (`cmd & 1 == 1`, followed by `ext`) entries:
-    ///   - `idx = (cmd & 0x007E) >> 1`
-    ///   - `yflip = (cmd & 0x0100) != 0`, `xflip = (cmd & 0x0200) != 0`
-    ///   - `cnt = 1 + ((ext >> 7) & 7)` when `cmd & 1 == 1`, else `1`
-    ///   - `ext & 0x7F == 0x40`: copy from already-built `GRAM[idx + k]`
-    ///   - `ext & 0x7F == 0x10`: copy from `GROM[idx + k]` (e.g. `GROM[0]` = blank card)
-    ///   - `ext & 0x7F == 0x70`: shift `bg_pic_base[idx + k]` down 7 rows (1-px floor line)
-    ///   - otherwise: copy `cnt` consecutive cards from `bg_pic_base[idx + k]`.
+    ///   - `idx = (cmd >> 1) & 0x3F` (6-bit card index within selected bank)
+    ///   - `invert = (cmd & 0x0080) != 0` (bitwise NOT `^ 0xFF`)
+    ///   - `yflip = (cmd & 0x0100) != 0` (reverse row order)
+    ///   - `xflip = (cmd & 0x0200) != 0` (reverse bits in each row)
+    ///   - `cnt = 1 + ((ext >> 7) & 7)` when `has_ext`, else `1`
+    ///   - `rot90 = has_ext && (ext & 0x0008) != 0` (90-degree clockwise rotation)
+    ///   - Source selection from `ext & 0x0070`:
+    ///     - `ext & 0x10 != 0` (`0x10`/`0x30`/`0x50`/`0x70`): `GROM[(((ext >> 5) & 3) << 6) | idx + k]`
+    ///     - `ext & 0x40 != 0` (`0x40`): already-built `GRAM[(idx + k) & 0x3F]`
+    ///     - otherwise (`0x00`/`0x20`): `bg_pic_base[((((ext >> 5) & 1) << 6) | idx) + k]`.
     fn load_exec_gram(&mut self, bg_base: u16, gram_table: u16) {
         let total = usize::from((self.read(gram_table) & 0x03FF).min(64));
         if total == 0 || total == 0x03FF {
@@ -2173,32 +2176,45 @@ impl Bus {
                 0
             };
             let cnt = if has_ext { 1 + usize::from((ext >> 7) & 7) } else { 1 };
+            let invert = (cmd & 0x0080) != 0;
             let yflip = (cmd & 0x0100) != 0;
             let xflip = (cmd & 0x0200) != 0;
-            let idx = usize::from((cmd & 0x007E) >> 1);
-            let mode = ext & 0x007F;
+            let rot90 = has_ext && (ext & 0x0008) != 0;
+            let idx = usize::from((cmd >> 1) & 0x3F);
 
             for k in 0..cnt {
                 if dst >= total {
                     break;
                 }
                 let mut card = [0u8; 8];
-                if has_ext && mode == 0x40 {
+                if has_ext && (ext & 0x0010) != 0 {
+                    let bank = usize::from((ext >> 5) & 0x03);
+                    let src_card = ((bank << 6) | idx).wrapping_add(k) & 0xFF;
+                    card.copy_from_slice(&self.grom[src_card * 8..src_card * 8 + 8]);
+                } else if has_ext && (ext & 0x0040) != 0 {
                     let src_card = (idx + k) & 0x3F;
                     card.copy_from_slice(&self.gram[src_card * 8..src_card * 8 + 8]);
-                } else if has_ext && mode == 0x10 {
-                    let src_card = (idx + k) & 0xFF;
-                    card.copy_from_slice(&self.grom[src_card * 8..src_card * 8 + 8]);
                 } else {
-                    let src_addr = bg_base.wrapping_add(((idx + k) * 8) as u16);
+                    let bank = if has_ext { usize::from((ext >> 5) & 0x01) } else { 0 };
+                    let card_idx = ((bank << 6) | idx) + k;
+                    let src_addr = bg_base.wrapping_add((card_idx * 8) as u16);
                     for (r, byte) in card.iter_mut().enumerate() {
                         *byte = (self.cartridge.read(src_addr.wrapping_add(r as u16)).unwrap_or(0)
                             & 0xFF) as u8;
                     }
-                    if has_ext && mode == 0x70 {
-                        let top = card[0];
-                        card = [0, 0, 0, 0, 0, 0, 0, top];
+                }
+                if rot90 {
+                    let mut rot = [0u8; 8];
+                    for (r, slot) in rot.iter_mut().enumerate() {
+                        let mut out = 0u8;
+                        for (c, &src_row) in card.iter().enumerate() {
+                            if ((src_row >> (7 - r)) & 1) != 0 {
+                                out |= 1 << c;
+                            }
+                        }
+                        *slot = out;
                     }
+                    card = rot;
                 }
                 if yflip {
                     card.reverse();
@@ -2206,6 +2222,11 @@ impl Bus {
                 if xflip {
                     for b in &mut card {
                         *b = b.reverse_bits();
+                    }
+                }
+                if invert {
+                    for b in &mut card {
+                        *b = !*b;
                     }
                 }
                 self.gram[dst * 8..dst * 8 + 8].copy_from_slice(&card);
@@ -2265,9 +2286,8 @@ impl Bus {
                 let y = (y_fp >> 8) & 0x007F;
                 let use_exec_gram =
                     has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
-                let mut yres = (attr & 0x00C0) != 0;
 
-                let a_reg = if use_exec_gram {
+                let (x_reg, y_reg, a_reg) = if use_exec_gram {
                     let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
                     let pic_idx = self.read(desc.wrapping_add(5)) & 0x00FF;
                     let frame_off = if num_frames > 1 {
@@ -2285,36 +2305,61 @@ impl Bus {
                                 self.gram[card * 8 + i] = (w & 0x00FF) as u8;
                             }
                         }
-                        if (attr & 0x0800) != 0 {
-                            yres = true;
-                        }
                     }
-                    // EXEC `[base+0]` attribute mapping (verified in AD&D & Armor Battle):
-                    // bits 2..0 = fg color lo, bit 4 = fg color bit 3 (STIC A bit 12),
-                    // bit 13 = behind-background priority.
+                    // EXEC `[base+0]` attribute mapping (verified bit-for-bit across Popeye,
+                    // AD&D, Armor Battle, BurgerTime, and Lock 'N' Chase):
+                    //   bit 13 ($2000) -> STIC X XSIZE  ($0400)
+                    //   bit 12 ($1000) -> STIC X VIS    ($0200)
+                    //   bit 11 ($0800) -> STIC X INTR   ($0100)
+                    //   bit 10 ($0400) -> STIC Y YFLIP  ($0800)
+                    //   bit  9 ($0200) -> STIC Y XFLIP  ($0400)
+                    //   bit  8 ($0100) -> STIC Y YSIZE4 ($0200)
+                    //   bit  7 ($0080) -> STIC Y YSIZE2 ($0100)
+                    //   bit  6 ($0040) -> STIC Y YRES   ($0080)
+                    //   bit  4 ($0010) -> STIC A FG[3]  ($1000)
+                    //   bits 2..0      -> STIC A FG[2:0]
+                    let xsize = if (attr & 0x2000) != 0 { 0x0400 } else { 0 };
+                    let vis = if (attr & 0x1000) != 0 { 0x0200 } else { 0 };
+                    let intr = if (attr & 0x0800) != 0 { 0x0100 } else { 0 };
+                    let xr = if x != 0 && desc != 0 { x | xsize | vis | intr } else { 0 };
+
+                    let mut yr = y;
+                    if (attr & 0x0040) != 0 {
+                        yr |= 0x0080; // YRES
+                    }
+                    if (attr & 0x0080) != 0 {
+                        yr |= 0x0100; // YSIZE2
+                    }
+                    if (attr & 0x0100) != 0 {
+                        yr |= 0x0200; // YSIZE4
+                    }
+                    if (attr & 0x0200) != 0 {
+                        yr |= 0x0400; // XFLIP
+                    }
+                    if (attr & 0x0400) != 0 {
+                        yr |= 0x0800; // YFLIP
+                    }
+
                     let fg_lo = attr & 0x0007;
                     let fg_hi = if (attr & 0x0010) != 0 { 0x1000 } else { 0 };
-                    let prio = attr & 0x2000;
-                    prio | fg_hi | 0x0800 | ((card as u16) << 3) | fg_lo
-                } else if (attr & 0x0800) != 0 {
-                    attr & 0x19FF
+                    let prio = if (attr & 0x4000) != 0 { 0x2000 } else { 0 };
+                    let ar = prio | fg_hi | 0x0800 | ((card as u16) << 3) | fg_lo;
+                    (xr, yr, ar)
                 } else {
-                    attr & 0x1FFF
+                    let ar = if (attr & 0x0800) != 0 { attr & 0x19FF } else { attr & 0x1FFF };
+                    let xr = if x != 0 && desc != 0 { x | 0x0200 | (attr & 0x0100) } else { 0 };
+                    let mut yr = y;
+                    if (attr & 0x0080) != 0 {
+                        yr |= 0x0080;
+                    }
+                    if (attr & 0x0200) != 0 {
+                        yr |= 0x0400;
+                    }
+                    if (attr & 0x0400) != 0 {
+                        yr |= 0x0800;
+                    }
+                    (xr, yr, ar)
                 };
-
-                // EXEC `[base+0]` bit 12 (`$1000`) or bit 11 (`$0800`) enables STIC VIS (`$0200`).
-                let vis = if (attr & 0x1800) != 0 || !use_exec_gram { 0x0200 } else { 0 };
-                let x_reg = if x != 0 && desc != 0 { x | vis | (attr & 0x0100) } else { 0 };
-                let mut y_reg = y;
-                if yres {
-                    y_reg |= 0x0080; // YRES (16-row double vertical resolution)
-                }
-                if (attr & 0x0200) != 0 {
-                    y_reg |= 0x0400; // EXEC bit 9 -> STIC XFLIP
-                }
-                if (attr & 0x0400) != 0 {
-                    y_reg |= 0x0800; // EXEC bit 10 -> STIC YFLIP
-                }
                 if via_bus {
                     self.write(m as u16, x_reg);
                     self.write(8 + m as u16, y_reg);
