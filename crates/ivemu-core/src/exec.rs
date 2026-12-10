@@ -34,6 +34,9 @@ pub const TITLE_IDLE_LOOP: u16 = 0x1FE8;
 pub const EXEC_MAIN_LOOP: u16 = 0x1FEC;
 /// Return trampoline after an EXEC-invoked game callback (`JR R5`).
 pub const CALLBACK_RETURN: u16 = 0x1FF0;
+/// Native CP1610 single-word `PULR R7` return trampoline used by `$14F1` / `$152F` when
+/// dispatching a `$035D` hand-controller callback directly from a caller's context.
+pub const POP_R7_RETURN: u16 = 0x1FF2;
 /// Native CP1610 epilogue for `$17C1` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R7`).
 pub const RESTORE_R1_R4: u16 = 0x1FF4;
 /// Native CP1610 epilogue for `$17C0` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R0; PULR R7`).
@@ -107,6 +110,8 @@ pub fn build_exec_rom() -> Box<[u16; 4096]> {
 
     // $1FF0: Return point for EXEC-invoked callbacks.
     rom[0x0FF0] = 0x0034;
+    // $1FF2: Native `PULR R7` trampoline for synchronous `$14F1` / `$152F` callback calls.
+    rom[0x0FF2] = 0x02B7; // PULR R7
 
     // $1FF4..$1FF8: Native CP1610 restore epilogue pushed by `$17C1`.
     rom[0x0FF4] = 0x02B4; // PULR R4

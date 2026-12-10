@@ -14,29 +14,45 @@
 //! - `$035F`: active 16-bit sound/music script pointer
 #![forbid(unsafe_code)]
 
+use iv_cp1610::Bus as CpuBus;
+
 use crate::bus::Bus;
 
 /// Synthetic idle/end script address stored in `$035F` when playback finishes.
 pub const SOUND_IDLE_PTR: u16 = 0x1A93;
-/// Synthetic silence script pointer used by `$1607` / `$160A`.
-pub const SOUND_SILENCE_PTR: u16 = 0x160E;
+/// Synthetic built-in click/tick pointer used by `$1607` / `$160A` (`$160E`).
+pub const SOUND_CLICK_PTR: u16 = 0x160E;
 /// Synthetic built-in low-buzz pointer used by `$1EB4`.
 pub const SOUND_BUZZ_PTR: u16 = 0x1EB9;
 /// Synthetic built-in 3-chord chime pointer used by `$1EBD` / `$1EC4`.
 pub const SOUND_CHIME_PTR: u16 = 0x1EC8;
 /// Synthetic built-in short beep pointer used by `$1ED5`.
 pub const SOUND_BEEP_PTR: u16 = 0x1ED9;
+/// Synthetic built-in 3-channel warble ring pointer used by `$1F1B` / `$1F1D`.
+pub const SOUND_RING_PTR: u16 = 0x1F21;
+/// Internal phase-2 address for `$1F21` warble ring.
+const SOUND_RING_PHASE2_PTR: u16 = 0x1F29;
+/// Internal end sentinel that silences PSG at the end of non-envelope built-in SFX.
+const SOUND_STOP_PSG_PTR: u16 = 0x1F2E;
 
 impl Bus {
+    /// Writes a single PSG register (`0..=13`) through the bus so I/O writes match real EXEC.
+    #[inline]
+    fn write_psg(&mut self, reg: u8, val: u8) {
+        self.write(0x01F0 + u16::from(reg), u16::from(val));
+    }
+
     /// Silences all PSG sound channels and resets mixer to 3-tone enabled (`$38`).
     pub(crate) fn exec_silence_psg(&mut self) {
         for r in 0..14u8 {
-            self.psg.write(r, if r == 8 { 0x38 } else { 0x00 });
+            self.write_psg(r, 0x00);
         }
+        self.write_psg(8, 0x38);
     }
 
     /// Starts an EXEC sound effect script (`$1BBB` / `$1BBE` / `$1BBF` / built-in effects) if
-    /// `priority >= scratch[$0146]`, initializing `$0146`, `$0148..=$0154`, `$0159`, and `$035F`.
+    /// `priority >= scratch[$0146]` (or `force`), initializing `$0145`, `$0146`, `$0148..=$0154`,
+    /// `$0159`, and `$035F`.
     pub(crate) fn exec_start_sfx(
         &mut self,
         script_ptr: u16,
@@ -47,6 +63,7 @@ impl Bus {
         if !force && priority < self.scratch_ram[0x46] {
             return;
         }
+        self.scratch_ram[0x45] = 0x00;
         self.scratch_ram[0x46] = priority;
         self.scratch_ram[0x48] = 0x02;
         self.scratch_ram[0x49] = 0x0C;
@@ -59,14 +76,13 @@ impl Bus {
     }
 
     /// Starts an EXEC music sequence (`$1B27` mode `$02`, `$1B5D` mode `$06`, `$1B95` mode `$0A`).
+    /// Boundary-verified against Carnival, Donkey Kong, Donkey Kong Junior, Dragonfire, and
+    /// Frogger: silences PSG and sets `$0148 = 2`, `$0149 = mode`, `$035F = script_ptr` without
+    /// modifying `$014A..=$0154`.
     pub(crate) fn exec_start_music(&mut self, script_ptr: u16, mode: u8) {
         self.exec_silence_psg();
         self.scratch_ram[0x48] = 0x02;
         self.scratch_ram[0x49] = mode;
-        self.scratch_ram[0x4A] = 0x00;
-        for b in &mut self.scratch_ram[0x4B..=0x54] {
-            *b = 0;
-        }
         self.system_ram[0x015F] = script_ptr;
     }
 
@@ -78,8 +94,10 @@ impl Bus {
             return;
         }
 
-        // Apply per-frame tone vibrato / sweep deltas ($014B..$0154) when active.
-        self.apply_sound_modulation();
+        // Apply per-frame tone vibrato / sweep deltas ($014B..$0154) when SFX mode is active.
+        if mode == 0x0C {
+            self.apply_sound_modulation();
+        }
 
         match mode {
             0x0C => self.tick_sfx_bytecode(),
@@ -98,16 +116,16 @@ impl Bus {
         if da != 0 {
             let cur = u16::from(self.psg.read(0)) | (u16::from(self.psg.read(4) & 0x0F) << 8);
             let next = cur.wrapping_add(i16::from(da) as u16) & 0x0FFF;
-            self.psg.write(0, (next & 0xFF) as u8);
-            self.psg.write(4, ((next >> 8) & 0x0F) as u8);
+            self.write_psg(0, (next & 0xFF) as u8);
+            self.write_psg(4, ((next >> 8) & 0x0F) as u8);
         }
         // Channel B vibrato ($014E, flips sign each frame as seen in Mission X).
         let db = self.scratch_ram[0x4E] as i8;
         if db != 0 {
             let cur = u16::from(self.psg.read(1)) | (u16::from(self.psg.read(5) & 0x0F) << 8);
             let next = cur.wrapping_add(i16::from(db) as u16) & 0x0FFF;
-            self.psg.write(1, (next & 0xFF) as u8);
-            self.psg.write(5, ((next >> 8) & 0x0F) as u8);
+            self.write_psg(1, (next & 0xFF) as u8);
+            self.write_psg(5, ((next >> 8) & 0x0F) as u8);
             self.scratch_ram[0x4E] = db.wrapping_neg() as u8;
         }
         // Channel C vibrato ($0150, flips sign each frame as seen in Mission X).
@@ -115,9 +133,17 @@ impl Bus {
         if dc != 0 {
             let cur = u16::from(self.psg.read(2)) | (u16::from(self.psg.read(6) & 0x0F) << 8);
             let next = cur.wrapping_add(i16::from(dc) as u16) & 0x0FFF;
-            self.psg.write(2, (next & 0xFF) as u8);
-            self.psg.write(6, ((next >> 8) & 0x0F) as u8);
+            self.write_psg(2, (next & 0xFF) as u8);
+            self.write_psg(6, ((next >> 8) & 0x0F) as u8);
             self.scratch_ram[0x50] = dc.wrapping_neg() as u8;
+        }
+        // Noise period sweep ($0151, observed in Royal Dealer: $FE decrements R9 by 1/2 per tick).
+        let dn = self.scratch_ram[0x51] as i8;
+        if dn != 0 && (self.exec_state.frame_count & 1) == 0 {
+            let step = if dn > 0 { (dn + 1) >> 1 } else { (dn - 1) / 2 };
+            let cur = self.psg.read(9) as i16;
+            let next = (cur + i16::from(step)).clamp(1, 31) as u8;
+            self.write_psg(9, next);
         }
     }
 
@@ -137,7 +163,16 @@ impl Bus {
 
         let mut ptr = self.system_ram[0x015F];
         match ptr {
-            SOUND_SILENCE_PTR | SOUND_IDLE_PTR | 0 => {
+            SOUND_IDLE_PTR | 0 => {
+                // End of SFX: clear sequencer state WITHOUT silencing PSG so hardware envelopes
+                // and fire-and-forget effects (Fathom, Biplanes, Armor Battle) play out naturally.
+                self.scratch_ram[0x46] = 0;
+                self.scratch_ram[0x49] = 0;
+                self.scratch_ram[0x4A] = 0;
+                self.system_ram[0x015F] = SOUND_IDLE_PTR;
+                return;
+            }
+            SOUND_STOP_PSG_PTR => {
                 self.exec_silence_psg();
                 self.scratch_ram[0x46] = 0;
                 self.scratch_ram[0x49] = 0;
@@ -145,49 +180,94 @@ impl Bus {
                 self.system_ram[0x015F] = SOUND_IDLE_PTR;
                 return;
             }
+            SOUND_CLICK_PTR => {
+                // Built-in short click/tick ($1607 / $160A), observed in Crazy Clones:
+                // R3=$80, R8=$3E, R9=$01, R0=$18, R11=$30 (envelope-decayed) for 5 frames.
+                self.write_psg(0, 0x18);
+                self.write_psg(3, 0x80);
+                self.write_psg(4, 0x00);
+                self.write_psg(7, 0x00);
+                self.write_psg(8, 0x3E);
+                self.write_psg(9, 0x01);
+                self.write_psg(10, 0x00);
+                self.write_psg(11, 0x30);
+                self.scratch_ram[0x4A] = 5;
+                self.system_ram[0x015F] = SOUND_IDLE_PTR;
+                return;
+            }
             SOUND_CHIME_PTR => {
                 // Built-in 3-chord decaying chime ($1EBD / $1EC4), synthesized from observed
-                // Carnival/Auto Racing PSG output (R0=$18, R1=$30, R2=$60, R3=$33, R10=$08).
-                self.psg.write(0, 0x18);
-                self.psg.write(1, 0x30);
-                self.psg.write(2, 0x60);
-                self.psg.write(3, 0x33);
-                self.psg.write(4, 0x00);
-                self.psg.write(5, 0x00);
-                self.psg.write(6, 0x00);
-                self.psg.write(7, 0x00);
-                self.psg.write(8, 0x38);
-                self.psg.write(9, 0x01);
-                self.psg.write(10, 0x08);
-                self.psg.write(11, 0x30);
-                self.psg.write(12, 0x30);
-                self.psg.write(13, 0x30);
+                // Carnival/Auto Racing/Royal Dealer PSG output (R0=$18, R1=$30, R2=$60, R3=$33).
+                self.write_psg(0, 0x18);
+                self.write_psg(1, 0x30);
+                self.write_psg(2, 0x60);
+                self.write_psg(3, 0x33);
+                self.write_psg(4, 0x00);
+                self.write_psg(5, 0x00);
+                self.write_psg(6, 0x00);
+                self.write_psg(7, 0x00);
+                self.write_psg(8, 0x38);
+                self.write_psg(9, 0x01);
+                self.write_psg(10, 0x08);
+                self.write_psg(11, 0x30);
+                self.write_psg(12, 0x30);
+                self.write_psg(13, 0x30);
                 self.scratch_ram[0x4A] = 28;
-                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                self.system_ram[0x015F] = SOUND_IDLE_PTR;
                 return;
             }
             SOUND_BEEP_PTR => {
                 // Built-in short high click/beep ($1ED5).
-                self.psg.write(0, 0x40);
-                self.psg.write(4, 0x01);
-                self.psg.write(8, 0x3E);
-                self.psg.write(11, 0x0E);
-                self.psg.write(12, 0x00);
-                self.psg.write(13, 0x00);
+                self.write_psg(0, 0x40);
+                self.write_psg(4, 0x01);
+                self.write_psg(8, 0x3E);
+                self.write_psg(11, 0x0E);
+                self.write_psg(12, 0x00);
+                self.write_psg(13, 0x00);
                 self.scratch_ram[0x4A] = 6;
-                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                self.system_ram[0x015F] = SOUND_STOP_PSG_PTR;
                 return;
             }
             SOUND_BUZZ_PTR => {
                 // Built-in low buzz/alert ($1EB4).
-                self.psg.write(0, 0xA0);
-                self.psg.write(4, 0x02);
-                self.psg.write(8, 0x3E);
-                self.psg.write(11, 0x0C);
-                self.psg.write(12, 0x00);
-                self.psg.write(13, 0x00);
+                self.write_psg(0, 0xA0);
+                self.write_psg(4, 0x02);
+                self.write_psg(8, 0x3E);
+                self.write_psg(11, 0x0C);
+                self.write_psg(12, 0x00);
+                self.write_psg(13, 0x00);
                 self.scratch_ram[0x4A] = 8;
-                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                self.system_ram[0x015F] = SOUND_STOP_PSG_PTR;
+                return;
+            }
+            SOUND_RING_PTR => {
+                // Built-in 3-channel warble ring ($1F1B / $1F1D), observed in Crazy Clones:
+                // Phase 1: R0=$28, R1=$29, R2=$2A, R8=$38, R11..R13=$0D for 2 ticks.
+                self.write_psg(0, 0x28);
+                self.write_psg(1, 0x29);
+                self.write_psg(2, 0x2A);
+                self.write_psg(4, 0x00);
+                self.write_psg(5, 0x00);
+                self.write_psg(6, 0x00);
+                self.write_psg(8, 0x38);
+                self.write_psg(11, 0x0D);
+                self.write_psg(12, 0x0D);
+                self.write_psg(13, 0x0D);
+                self.scratch_ram[0x4A] = 2;
+                self.system_ram[0x015F] = SOUND_RING_PHASE2_PTR;
+                return;
+            }
+            SOUND_RING_PHASE2_PTR => {
+                // Phase 2: R0=$30, R11..R13=$0B for 1 tick; loop `$0159` times then silence.
+                self.write_psg(0, 0x30);
+                self.write_psg(11, 0x0B);
+                self.write_psg(12, 0x0B);
+                self.write_psg(13, 0x0B);
+                self.scratch_ram[0x4A] = 1;
+                let left = self.scratch_ram[0x59].saturating_sub(1);
+                self.scratch_ram[0x59] = left;
+                self.system_ram[0x015F] =
+                    if left > 0 { SOUND_RING_PTR } else { SOUND_STOP_PSG_PTR };
                 return;
             }
             _ => {}
@@ -223,11 +303,11 @@ impl Bus {
                     let low10 = self.cartridge.read(ptr).unwrap_or(0) & 0x03FF;
                     ptr = ptr.wrapping_add(1);
                     let period = (((w >> 4) & 0x03) << 10) | low10;
-                    self.psg.write(ch, (period & 0xFF) as u8);
-                    self.psg.write(4 + ch, ((period >> 8) & 0x0F) as u8);
+                    self.write_psg(ch, (period & 0xFF) as u8);
+                    self.write_psg(4 + ch, ((period >> 8) & 0x0F) as u8);
                     let vol = ((w >> 6) & 0x0F) as u8;
                     if vol != 0 {
-                        self.psg.write(11 + ch, vol);
+                        self.write_psg(11 + ch, vol);
                     }
                 }
                 // Set tone vibrato / sweep delta (0x1): 2-word command.
@@ -251,7 +331,7 @@ impl Bus {
                         _ => 1,
                     };
                     let vol = ((w >> 6) & 0x0F) as u8;
-                    self.psg.write(11 + ch, vol);
+                    self.write_psg(11 + ch, vol);
                 }
                 // Loop / jump target bidecle (0x7): 3-word command (skip target setup).
                 0x7 => {
@@ -259,14 +339,14 @@ impl Bus {
                 }
                 // Mixer register R8 (0x9): 1-word command; bits 9..4 = 6-bit mixer byte.
                 0x9 => {
-                    self.psg.write(8, ((w >> 4) & 0x3F) as u8);
+                    self.write_psg(8, ((w >> 4) & 0x3F) as u8);
                 }
                 // Short Wait (`w & 0x3F == 0x2B`) or Envelope Shape R10 (`w & 0x3F == 0x0B`).
                 0xB => {
                     if (w & 0x003F) == 0x000B {
                         let shape = ((w >> 6) & 0x0F) as u8;
-                        self.psg.write(10, shape);
-                        self.psg.write(11, 0x30);
+                        self.write_psg(10, shape);
+                        self.write_psg(11, 0x30);
                     } else {
                         let ticks = (((w >> 6) & 0x0F) + 1) as u8;
                         self.scratch_ram[0x4A] = ticks;
@@ -277,13 +357,13 @@ impl Bus {
                 0xC => {
                     let period = self.cartridge.read(ptr).unwrap_or(0);
                     ptr = ptr.wrapping_add(1);
-                    self.psg.write(3, (period & 0xFF) as u8);
-                    self.psg.write(7, ((period >> 8) & 0xFF) as u8);
+                    self.write_psg(3, (period & 0xFF) as u8);
+                    self.write_psg(7, ((period >> 8) & 0xFF) as u8);
                 }
                 // Noise period R9 (0xD): 1-word command; bits 9..5 = 5-bit noise period.
                 0xD => {
                     let noise = ((w >> 5) & 0x1F) as u8;
-                    self.psg.write(9, noise.max(1));
+                    self.write_psg(9, noise.max(1));
                 }
                 // Long wait (0x8F) or End sound (0xCF).
                 0xF => {
@@ -293,7 +373,8 @@ impl Bus {
                         self.scratch_ram[0x4A] = dur.saturating_add(1).max(1);
                         break;
                     } else if (w & 0x00FF) == 0x00CF {
-                        self.exec_silence_psg();
+                        // Do NOT silence PSG on End (0xCF): let hardware envelopes and
+                        // latched sounds ring out naturally (verified in Fathom & Biplanes).
                         self.scratch_ram[0x46] = 0;
                         self.scratch_ram[0x49] = 0;
                         self.scratch_ram[0x4A] = 0;
@@ -321,9 +402,9 @@ impl Bus {
         }
         // Staccato release gap between articulated notes.
         if mode == 0x08 {
-            self.psg.write(11, 0);
-            self.psg.write(12, 0);
-            self.psg.write(13, 0);
+            self.write_psg(11, 0);
+            self.write_psg(12, 0);
+            self.write_psg(13, 0);
             self.scratch_ram[0x48] = 2;
             self.scratch_ram[0x49] = 0x06;
             return;
@@ -347,20 +428,20 @@ impl Bus {
         let note = (w >> 4) & 0x3F;
         let dur_code = w & 0x0F;
         let base_p = note_to_psg_period(note);
-        self.psg.write(8, 0x38);
-        self.psg.write(0, (base_p & 0xFF) as u8);
-        self.psg.write(4, ((base_p >> 8) & 0x0F) as u8);
-        self.psg.write(11, 0x0F);
+        self.write_psg(8, 0x38);
+        self.write_psg(0, (base_p & 0xFF) as u8);
+        self.write_psg(4, ((base_p >> 8) & 0x0F) as u8);
+        self.write_psg(11, 0x0F);
 
         if mode == 0x06 || mode == 0x0A {
             let p_b = (base_p >> 1).max(1);
             let p_c = (base_p >> 2).max(1);
-            self.psg.write(1, (p_b & 0xFF) as u8);
-            self.psg.write(5, ((p_b >> 8) & 0x0F) as u8);
-            self.psg.write(2, (p_c & 0xFF) as u8);
-            self.psg.write(6, ((p_c >> 8) & 0x0F) as u8);
-            self.psg.write(12, 0x0F);
-            self.psg.write(13, 0x0F);
+            self.write_psg(1, (p_b & 0xFF) as u8);
+            self.write_psg(5, ((p_b >> 8) & 0x0F) as u8);
+            self.write_psg(2, (p_c & 0xFF) as u8);
+            self.write_psg(6, ((p_c >> 8) & 0x0F) as u8);
+            self.write_psg(12, 0x0F);
+            self.write_psg(13, 0x0F);
         }
 
         let (ticks, next_mode) = match dur_code {

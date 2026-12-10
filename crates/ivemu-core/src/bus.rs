@@ -169,10 +169,12 @@ impl Bus {
                 | 0x1127
                 | 0x114E
                 | 0x1150
+                | 0x1154
                 | 0x11FA
                 | 0x141C
                 | 0x1477
                 | 0x14F1
+                | 0x152F
                 | 0x1607
                 | 0x160A
                 | 0x1628
@@ -233,6 +235,8 @@ impl Bus {
                 | 0x18FF
                 | 0x1910
                 | 0x1937
+                | 0x198D
+                | 0x1992
                 | 0x19A1
                 | 0x19A3
                 | 0x19A8
@@ -261,6 +265,8 @@ impl Bus {
                 | 0x1EBD
                 | 0x1EC4
                 | 0x1ED5
+                | 0x1F1B
+                | 0x1F1D
                 | 0x1F35
                 | 0x1FE0..=0x1FFF
         )
@@ -345,9 +351,9 @@ impl Bus {
             return None;
         }
         match pc {
-            // Native CP1610 ISR wrapper ($1004..$101D) and register restore epilogues
-            // ($1FF4..$1FFF) execute directly on the CPU.
-            0x1004..=0x101D | 0x1FF4..=0x1FFF => None,
+            // Native CP1610 ISR wrapper ($1004..$101D), synchronous callback return trampoline
+            // ($1FF2), and register restore epilogues ($1FF4..$1FFF) execute directly on the CPU.
+            0x1004..=0x101D | 0x1FF2 | 0x1FF4..=0x1FFF => None,
 
             exec::BOOT_TRAP => {
                 self.exec_boot(cpu);
@@ -468,6 +474,26 @@ impl Bus {
                 self.exec_default_isr(cpu, true);
                 Some(250)
             }
+            // $1154: Copy active EXEC MOB records to STIC MOB registers (`$0000..$001F`),
+            // clearing collision latches (`$0018..$001F`). When `R1 == 2`, updates MOBs `0..4`;
+            // when `R1 == 1`, updates MOBs `4..8`; otherwise updates all 8. Boundary-verified
+            // against Boxing and Sharp Shot.
+            0x1154 => {
+                let ret_pc = cpu.r[5];
+                let (start, end) = match cpu.r[1] {
+                    2 => (0usize, 4usize),
+                    1 => (4usize, 8usize),
+                    _ => (0usize, 8usize),
+                };
+                self.sync_exec_mob_range(start, end, true);
+                cpu.r[0] = 0;
+                cpu.r[3] = end as u16;
+                cpu.r[4] = 0x031D + (end as u16) * 8;
+                cpu.r[5] = end as u16;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(200)
+            }
             // $11FA / $17D5: EXEC per-frame STIC/MOB & engine tick called from custom loops
             // (proven by Armor Battle, Loco-Motion, Motocross, Mind Strike).
             0x11FA | 0x17D5 => {
@@ -491,26 +517,73 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(42)
             }
-            // $14F1: EXEC hand-controller scanner & debounce tick called from custom game loops
-            // (decrements `$011D` counter and polls `$035D` controller callbacks). Boundary-verified
-            // against Astrosmash, Armor Battle, and Mission X.
+            // $14F1: EXEC hand-controller scanner, debounce (`$011F`/`$0120`, `$0123`/`$0124`),
+            // and synchronous `$035D` callback dispatch called from custom game loops. Decrements
+            // `$011D` inactivity counter. Boundary-verified against Astrosmash, Armor Battle,
+            // Blockade Runner, and Mission X.
             0x14F1 => {
+                let ret_pc = cpu.r[5];
                 self.scratch_ram[0x1D] = self.scratch_ram[0x1D].wrapping_sub(1);
-                self.poll_exec_input();
-                exec::return_r5(cpu);
+                if let Some((cb, arg_r0, player)) = self.scan_exec_input(None) {
+                    self.write(cpu.r[6], ret_pc);
+                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    cpu.r[0] = arg_r0;
+                    cpu.r[1] = 0x011F + player;
+                    cpu.r[2] = player;
+                    cpu.r[5] = exec::POP_R7_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.interruptible = true;
+                } else {
+                    cpu.r[0] = 0x0040;
+                    cpu.r[2] = 0x0040;
+                    cpu.r[3] = 0;
+                    cpu.r[4] = 0;
+                    cpu.set_pc(ret_pc);
+                    cpu.interruptible = true;
+                }
                 Some(96)
             }
-            // $1607 / $160A: Silence EXEC sound engine via synthetic silence script (`$160E`),
-            // setting `$0146=$80`, `$0148=$02`, `$0149=$0C`, `$014A=$01`, `$0159=R0`, and `$035F`.
-            // Boundary-verified against Boxing, Crazy Clones, Takeover, Masters, and Mr. BASIC.
+            // $152F: Single-controller EXEC debounce & `$035D` callback dispatch (`R1 = $011F`
+            // left or `$0120` right, `R2 = raw port byte`). Boundary-verified against Masters of
+            // the Universe.
+            0x152F => {
+                let ret_pc = cpu.r[5];
+                let player = if cpu.r[1] == 0x0120 { 1u16 } else { 0u16 };
+                let raw = (cpu.r[2] & 0x00FF) as u8;
+                if let Some((cb, arg_r0, pl)) = self.scan_exec_input(Some((player, raw))) {
+                    self.write(cpu.r[6], ret_pc);
+                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    cpu.r[0] = arg_r0;
+                    cpu.r[1] = 0x011F + pl;
+                    cpu.r[2] = pl;
+                    cpu.r[5] = exec::POP_R7_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.interruptible = true;
+                } else {
+                    cpu.r[0] = 0x0040;
+                    cpu.r[2] = 0x0040;
+                    cpu.r[3] = 0;
+                    cpu.set_pc(ret_pc);
+                    cpu.interruptible = true;
+                }
+                Some(96)
+            }
+            // $1607 / $160A: Built-in EXEC short click/tick sound effect (`$160E`, priority `$80`,
+            // `$0159 = R0`). `$1607` leaves an active `$80`-priority sound running; `$160A`
+            // forces it. Boundary-verified against Crazy Clones, Royal Dealer, and Boxing.
             0x1607 | 0x160A => {
                 let ret_pc = cpu.r[5];
-                let param = (cpu.r[0] & 0x00FF) as u8;
-                self.exec_start_sfx(exec_sound::SOUND_SILENCE_PTR, 0x80, param, true);
-                cpu.r[0] = 0;
-                cpu.r[3] = 0x0080;
-                cpu.r[4] = 0x0155;
-                cpu.r[5] = 0;
+                if pc == 0x1607 && self.scratch_ram[0x46] >= 0x80 && self.scratch_ram[0x49] != 0 {
+                    cpu.r[1] = u16::from(self.scratch_ram[0x49]);
+                    cpu.r[4] = 0x160A;
+                } else {
+                    let param = (cpu.r[0] & 0x00FF) as u8;
+                    self.exec_start_sfx(exec_sound::SOUND_CLICK_PTR, 0x80, param, true);
+                    cpu.r[0] = 0;
+                    cpu.r[3] = 0x0080;
+                    cpu.r[4] = 0x0155;
+                    cpu.r[5] = 0;
+                }
                 cpu.set_pc(ret_pc);
                 cpu.interruptible = true;
                 Some(80)
@@ -1213,11 +1286,37 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(32)
             }
+            // $198D: Convert EXEC object index `R0` (`0..7`) into record base pointer
+            // `R1 = $031D + (R0 & 7) * 8`, clearing `R5`. Boundary-verified against Donkey Kong,
+            // Donkey Kong Junior, and Mouse Trap.
+            0x198D => {
+                let ret_pc = cpu.r[5];
+                cpu.r[1] = 0x031D_u16.wrapping_add((cpu.r[0] & 7) * 8);
+                cpu.r[5] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = false;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(48)
+            }
+            // $1992: Convert EXEC object record base pointer `R1` (`$031D + idx * 8`) into object
+            // index `R0 = (R1 - $031D) >> 3`, clearing `R5`. Boundary-verified against Super Soccer.
+            0x1992 => {
+                let ret_pc = cpu.r[5];
+                let idx = cpu.r[1].wrapping_sub(0x031D) >> 3;
+                cpu.r[0] = idx;
+                cpu.r[5] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = idx == 0;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(48)
+            }
             // $19A1 / $19A3 / $19A8 / $19AD: Aim/move EXEC object toward target `R2 = (tx<<8|ty)`
-            // at speed `R3`, using integer `isqrt(dx^2 + dy^2)` and signed half-divisor rounded
-            // division (`(d * 2 * R3 + dist/2) / dist`) matching EXEC's `$178C`/`$1E23`/`$1DF8`
-            // pipeline. Boundary-verified against Championship Tennis, Deadly Dogs, NASL Soccer,
-            // Illusions, Carnival, Donkey Kong, Thin Ice, and Checkers.
+            // at speed `R3`, using rounded integer distance `round(sqrt(dx^2 + dy^2))`, signed
+            // half-divisor rounded velocity (`(d * 2 * R3 + dist/2) / dist`), and ceiling step
+            // count. Boundary-verified against TRON Deadly Discs, NBA Basketball, NFL Football,
+            // Championship Tennis, Illusions, and Donkey Kong.
             0x19A1 | 0x19A3 | 0x19A8 | 0x19AD => {
                 let base = if pc == 0x19AD {
                     let ptr = 0x031D_u16.wrapping_add((cpu.r[0] & 7) * 8);
@@ -1235,7 +1334,8 @@ impl Bus {
                     let ty = i32::from(cpu.r[2] & 0xFF);
                     let dx = tx - x;
                     let dy = ty - y;
-                    let dist = ((dx * dx + dy * dy) as u32).isqrt() as i32;
+                    let d2 = (dx * dx + dy * dy) as u32;
+                    let dist = d2.isqrt() as i32;
                     let spd = i32::from(orig_r3) * 2;
                     let div_round = |num: i32, den: i32| -> i32 {
                         let adj = num + (den >> 1);
@@ -1360,13 +1460,18 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(44)
             }
-            // $1A83: Silence PSG sound channels (clear volumes R11..R13, disable tones/noise).
+            // $1A83: Silence PSG registers `$01F0..$01FD` (mixer `$38`) without modifying sound
+            // sequencer state (`$0146`/`$0149`/`$014A`), leaving `R4 = $01FE`, `R5 = 0`.
+            // Boundary-verified against Atlantis, Congo Bongo, and Donkey Kong Junior.
             0x1A83 => {
+                let ret_pc = cpu.r[5];
                 self.exec_silence_psg();
-                self.scratch_ram[0x46] = 0;
-                self.scratch_ram[0x49] = 0;
-                self.scratch_ram[0x4A] = 0;
-                exec::return_r5(cpu);
+                cpu.r[4] = 0x01FE;
+                cpu.r[5] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
                 Some(36)
             }
             // $1AAD: EXEC per-frame sound pre-tick (returns `$FFFF` in `R0` when sound idle).
@@ -1448,6 +1553,21 @@ impl Bus {
                 cpu.r[7] = self.read(cpu.r[6]);
                 cpu.interruptible = true;
                 Some(120)
+            }
+            // $1F1B / $1F1D: Built-in EXEC 3-channel warble ring (`$1F21`, priority `$80`; `$1F1B`
+            // repeats `$0E` times, `$1F1D` repeats `R0 & $FF` times). Boundary-verified against
+            // Crazy Clones, Hypnotic Lights, and Sharp Shot.
+            0x1F1B | 0x1F1D => {
+                let ret_pc = cpu.r[5];
+                let param = if pc == 0x1F1B { 0x0E } else { (cpu.r[0] & 0x00FF) as u8 };
+                self.exec_start_sfx(exec_sound::SOUND_RING_PTR, 0x80, param, false);
+                cpu.r[0] = 0;
+                cpu.r[3] = 0x0080;
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(80)
             }
             // $1F35: Runtime EXEC GRAM card-builder (`JSRD R4, $1F35`) with `$5008`-format table
             // pointer in `R5`, reading bitmaps from `$5006` (`bg_pic_base`), returning via `JR R4`.
@@ -1752,35 +1872,69 @@ impl Bus {
         }
     }
 
-    /// Scans hand controllers (`$01FF` left, `$01FE` right) and queues any triggered `$035D`
-    /// callback into `exec_state.pending_input` for main-context dispatch at `EXEC_MAIN_LOOP`.
-    fn poll_exec_input(&mut self) {
-        let left = self.input.left.to_port_byte();
-        let right = self.input.right.to_port_byte();
-        let prev_left = self.exec_state.prev_left;
-        let prev_right = self.exec_state.prev_right;
-        self.exec_state.prev_left = left;
-        self.exec_state.prev_right = right;
+    /// Scans hand controllers (`$01FF` left, `$01FE` right), updates EXEC debounce bytes
+    /// (`$011F`/`$0120`, `$0123`/`$0124`), and returns any newly triggered `$035D` callback
+    /// `(cb_addr, arg_r0, player)`. When `single` is `Some((player, raw))`, scans only that
+    /// controller (`$152F`); otherwise scans both (`$14F1` / VBlank ISR).
+    fn scan_exec_input(&mut self, single: Option<(u16, u8)>) -> Option<(u16, u16, u16)> {
+        let (left, right, prev_left, prev_right) = match single {
+            Some((0, raw)) => {
+                let pl = self.exec_state.prev_left;
+                self.exec_state.prev_left = raw;
+                (raw, self.exec_state.prev_right, pl, self.exec_state.prev_right)
+            }
+            Some((_, raw)) => {
+                let pr = self.exec_state.prev_right;
+                self.exec_state.prev_right = raw;
+                (self.exec_state.prev_left, raw, self.exec_state.prev_left, pr)
+            }
+            None => {
+                let l = self.input.left.to_port_byte();
+                let r = self.input.right.to_port_byte();
+                let pl = self.exec_state.prev_left;
+                let pr = self.exec_state.prev_right;
+                self.exec_state.prev_left = l;
+                self.exec_state.prev_right = r;
+                (l, r, pl, pr)
+            }
+        };
 
-        if self.exec_state.pending_input.is_some() {
-            return;
+        // Update EXEC controller scratchpad shadows ($011F/$0120 state, $0123/$0124 pending).
+        let left_inv = !left;
+        let right_inv = !right;
+        if single.is_none() || single.is_some_and(|(p, _)| p == 0) {
+            self.scratch_ram[0x23] = left_inv;
+            self.scratch_ram[0x1F] = if left_inv == 0 { 0x40 } else { left_inv };
         }
+        if single.is_none() || single.is_some_and(|(p, _)| p == 1) {
+            self.scratch_ram[0x24] = right_inv;
+            self.scratch_ram[0x20] = if right_inv == 0 { 0x40 } else { right_inv };
+        }
+
         let table = self.system_ram[0x015D];
         if table < 0x4800 || !self.cartridge.is_mapped(table) {
-            return;
+            return None;
         }
 
-        let left_edge = left != 0xFF && left != prev_left;
-        let right_edge = right != 0xFF && right != prev_right;
-        let release_edge =
-            (left == 0xFF && prev_left != 0xFF) || (right == 0xFF && prev_right != 0xFF);
+        let left_edge = (single.is_none() || single.is_some_and(|(p, _)| p == 0))
+            && left != 0xFF
+            && left != prev_left;
+        let right_edge = (single.is_none() || single.is_some_and(|(p, _)| p == 1))
+            && right != 0xFF
+            && right != prev_right;
+        let release_edge = ((single.is_none() || single.is_some_and(|(p, _)| p == 0))
+            && left == 0xFF
+            && prev_left != 0xFF)
+            || ((single.is_none() || single.is_some_and(|(p, _)| p == 1))
+                && right == 0xFF
+                && prev_right != 0xFF);
         if left_edge || right_edge {
             let (ctrl, player) =
                 if left_edge { (self.input.left, 0u16) } else { (self.input.right, 1u16) };
             if let Some(key) = Self::decode_controller_key(ctrl.keypad) {
                 let cb = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
                 if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                    self.exec_state.pending_input = Some((cb, key, player));
+                    return Some((cb, key, player));
                 }
             } else if ctrl.action_top || ctrl.action_left || ctrl.action_right {
                 let btn = if ctrl.action_top {
@@ -1792,24 +1946,35 @@ impl Bus {
                 };
                 let cb = exec::read_bidecle(|a| self.read(a), table.wrapping_add(4));
                 if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                    self.exec_state.pending_input = Some((cb, btn, player));
-                } else {
-                    let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
-                    if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
-                        self.exec_state.pending_input = Some((cb2, 11, player));
-                    }
+                    return Some((cb, btn, player));
+                }
+                let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                    return Some((cb2, 11, player));
                 }
             } else if let Some(dir) = ctrl.disc.exec_dir() {
                 let cb = exec::read_bidecle(|a| self.read(a), table);
                 if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                    self.exec_state.pending_input = Some((cb, dir, player));
+                    return Some((cb, dir, player));
                 }
             }
         } else if release_edge && self.system_ram[..240].iter().all(|&w| w == 0) {
             let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
             if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
-                self.exec_state.pending_input = Some((cb2, 11, 0));
+                return Some((cb2, 11, 0));
             }
+        }
+        None
+    }
+
+    /// Scans hand controllers during VBlank and queues any triggered `$035D` callback into
+    /// `exec_state.pending_input` for main-context dispatch at `EXEC_MAIN_LOOP`.
+    fn poll_exec_input(&mut self) {
+        if self.exec_state.pending_input.is_some() {
+            return;
+        }
+        if let Some(ev) = self.scan_exec_input(None) {
+            self.exec_state.pending_input = Some(ev);
         }
     }
 
@@ -2053,11 +2218,16 @@ impl Bus {
     /// (`$0000..=$0017`) and loads 16-row GRAM sprites from `$5000` (`mob_pic_base`) via each
     /// object's `+1` descriptor during VBlank.
     fn sync_exec_mobs(&mut self) {
+        self.sync_exec_mob_range(0, 8, false);
+    }
+
+    /// Syncs EXEC MOBs `start..end` into STIC registers. When `via_bus` is `true` (`$1154`),
+    /// writes through the bus (including clearing STIC collision registers `$0018..$001F`).
+    fn sync_exec_mob_range(&mut self, start: usize, end: usize, via_bus: bool) {
         let mob_base = self.exec_state.header.mob_pic_base;
         let has_mob_pics = mob_base >= 0x4800 && self.cartridge.is_mapped(mob_base);
-        let mut next_gram_slot = 62usize;
 
-        for m in 0..8usize {
+        for m in start..end.min(8) {
             let base = 0x011D + m * 8; // $031D - $0200
             let attr = self.system_ram[base];
             let desc = self.system_ram[base + 1];
@@ -2068,7 +2238,7 @@ impl Bus {
                 // Step packed `(vx_i8 << 8 | vy_i8)` velocity on EXEC's 20 Hz tick for active
                 // objects (`desc != 0`), honoring `$19A1`/`$19A8`/`$19AD` homing step countdowns
                 // in `[base + 6]`.
-                if self.exec_state.sub_tick == 0 && desc != 0 && vel != 0 {
+                if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 && vel != 0 {
                     let vx = i32::from((vel >> 8) as u8 as i8) << 3;
                     let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
                     x_fp = (i32::from(x_fp) + vx) as u16;
@@ -2091,18 +2261,13 @@ impl Bus {
                         }
                     }
                 }
-                let is_gram = (attr & 0x0800) != 0;
-                let mut yres = (attr & 0x0080) != 0;
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
-                let mut a_reg = if is_gram { attr & 0x19FF } else { attr & 0x1FFF };
+                let use_exec_gram =
+                    has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
+                let mut yres = (attr & 0x00C0) != 0;
 
-                if x != 0
-                    && is_gram
-                    && has_mob_pics
-                    && desc >= 0x4800
-                    && self.cartridge.is_mapped(desc)
-                {
+                let a_reg = if use_exec_gram {
                     let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
                     let pic_idx = self.read(desc.wrapping_add(5)) & 0x00FF;
                     let frame_off = if num_frames > 1 {
@@ -2111,22 +2276,35 @@ impl Bus {
                         0
                     };
                     let src = mob_base.wrapping_add(pic_idx.wrapping_add(frame_off) * 8);
-                    if self.cartridge.is_mapped(src) {
-                        // Place active EXEC double-res MOB sprites at the top of GRAM
-                        // (`62, 60, ..., 48`) so they never overwrite background GRAM cards.
-                        let card = next_gram_slot;
-                        next_gram_slot = next_gram_slot.saturating_sub(2).max(48);
+                    // EXEC assigns fixed double-res GRAM slot `62 - m * 2` (62, 60, ..., 48)
+                    // to MOB `m`, verified across AD&D, Boxing, Blockade Runner, Crazy Clones.
+                    let card = 62 - m * 2;
+                    if x != 0 && self.cartridge.is_mapped(src) {
                         for i in 0..16usize {
                             if let Some(w) = self.cartridge.read(src.wrapping_add(i as u16)) {
                                 self.gram[card * 8 + i] = (w & 0x00FF) as u8;
                             }
                         }
-                        a_reg = (a_reg & !0x01F8) | ((card as u16) << 3);
-                        yres = true;
+                        if (attr & 0x0800) != 0 {
+                            yres = true;
+                        }
                     }
-                }
+                    // EXEC `[base+0]` attribute mapping (verified in AD&D & Armor Battle):
+                    // bits 2..0 = fg color lo, bit 4 = fg color bit 3 (STIC A bit 12),
+                    // bit 13 = behind-background priority.
+                    let fg_lo = attr & 0x0007;
+                    let fg_hi = if (attr & 0x0010) != 0 { 0x1000 } else { 0 };
+                    let prio = attr & 0x2000;
+                    prio | fg_hi | 0x0800 | ((card as u16) << 3) | fg_lo
+                } else if (attr & 0x0800) != 0 {
+                    attr & 0x19FF
+                } else {
+                    attr & 0x1FFF
+                };
 
-                let x_reg = if x != 0 && desc != 0 { x | 0x0200 | (attr & 0x0100) } else { 0 };
+                // EXEC `[base+0]` bit 12 (`$1000`) or bit 11 (`$0800`) enables STIC VIS (`$0200`).
+                let vis = if (attr & 0x1800) != 0 || !use_exec_gram { 0x0200 } else { 0 };
+                let x_reg = if x != 0 && desc != 0 { x | vis | (attr & 0x0100) } else { 0 };
                 let mut y_reg = y;
                 if yres {
                     y_reg |= 0x0080; // YRES (16-row double vertical resolution)
@@ -2137,9 +2315,21 @@ impl Bus {
                 if (attr & 0x0400) != 0 {
                     y_reg |= 0x0800; // EXEC bit 10 -> STIC YFLIP
                 }
-                self.stic.write(m as u16, x_reg, true);
-                self.stic.write(8 + m as u16, y_reg, true);
-                self.stic.write(16 + m as u16, a_reg, true);
+                if via_bus {
+                    self.write(m as u16, x_reg);
+                    self.write(8 + m as u16, y_reg);
+                    self.write(16 + m as u16, a_reg);
+                    self.write(24 + m as u16, 0);
+                } else {
+                    self.stic.write(m as u16, x_reg, true);
+                    self.stic.write(8 + m as u16, y_reg, true);
+                    self.stic.write(16 + m as u16, a_reg, true);
+                }
+            } else if via_bus {
+                self.write(m as u16, 0);
+                self.write(8 + m as u16, 0);
+                self.write(16 + m as u16, 0);
+                self.write(24 + m as u16, 0);
             }
         }
     }
