@@ -638,8 +638,8 @@ mod tests {
         assert_eq!(c.bus.scratch_ram[0x46], 0x08);
         assert_eq!(c.bus.scratch_ram[0x49], 0x0C);
         // Tick twice (initial 2-frame $0148 delay, then execute bytecode + End).
-        c.bus.tick_exec_sound();
-        c.bus.tick_exec_sound();
+        c.bus.tick_exec_sound(&mut c.cpu);
+        c.bus.tick_exec_sound(&mut c.cpu);
         // End (0xCF) clears sequencer state while leaving PSG registers latched.
         assert_eq!(c.bus.scratch_ram[0x46], 0x00);
         assert_eq!(c.bus.scratch_ram[0x49], 0x00);
@@ -692,8 +692,8 @@ mod tests {
         c.run_frame(Input::default());
 
         c.bus.exec_start_sfx(0x5100, 0x80, 0, true);
-        c.bus.tick_exec_sound(); // startup delay
-        c.bus.tick_exec_sound(); // executes up to 08F 001 (wait 2)
+        c.bus.tick_exec_sound(&mut c.cpu); // startup delay
+        c.bus.tick_exec_sound(&mut c.cpu); // executes up to 08F 001 (wait 2)
         assert_eq!(c.bus.psg.read(3), 0x22);
         assert_eq!(c.bus.psg.read(7), 0xF2);
         assert_eq!(c.bus.psg.read(10), 0x0A);
@@ -702,9 +702,9 @@ mod tests {
         assert_eq!(c.bus.psg.read(13), 0x30);
         assert_eq!(c.bus.scratch_ram[0x4B], 0x41);
 
-        c.bus.tick_exec_sound(); // wait countdown 2->1, sweeps R0 += $41
+        c.bus.tick_exec_sound(&mut c.cpu); // wait countdown 2->1, sweeps R0 += $41
         assert_eq!(c.bus.psg.read(0), 0x41);
-        c.bus.tick_exec_sound(); // wait expires -> executes 2CF (end + silence PSG)
+        c.bus.tick_exec_sound(&mut c.cpu); // wait expires -> executes 2CF (end + silence PSG)
         assert_eq!(c.bus.psg.read(11), 0x00);
         assert_eq!(c.bus.psg.read(12), 0x00);
         assert_eq!(c.bus.psg.read(13), 0x00);
@@ -902,8 +902,8 @@ mod tests {
 
         // Test Mode $02 unison + staccato gap + extended prefix + rest.
         c.bus.exec_start_music(0x5100, 0x02);
-        c.bus.tick_exec_sound(); // startup delay 2 -> 1
-        c.bus.tick_exec_sound(); // fetches $00FC: 3-channel unison, 6 on + mode 0x04
+        c.bus.tick_exec_sound(&mut c.cpu); // startup delay 2 -> 1
+        c.bus.tick_exec_sound(&mut c.cpu); // fetches $00FC: 3-channel unison, 6 on + mode 0x04
         assert_eq!(c.bus.scratch_ram[0x48], 6);
         assert_eq!(c.bus.scratch_ram[0x49], 0x04);
         assert_eq!(c.bus.psg.read(11), 0x0F);
@@ -911,21 +911,21 @@ mod tests {
         assert_eq!(c.bus.psg.read(13), 0x0F);
         assert_eq!(c.bus.psg.read(0), c.bus.psg.read(1));
         for _ in 0..6 {
-            c.bus.tick_exec_sound(); // 5 countdown ticks + 6th enters 2-frame silent gap
+            c.bus.tick_exec_sound(&mut c.cpu); // 5 countdown ticks + 6th enters 2-frame silent gap
         }
         assert_eq!(c.bus.scratch_ram[0x49], 0x02);
         assert_eq!(c.bus.scratch_ram[0x48], 2);
         assert_eq!(c.bus.psg.read(11), 0);
         // Advance through 2-frame gap into extended-duration note ($03F2 + $00FC = 72 = 70 + 2).
-        c.bus.tick_exec_sound();
-        c.bus.tick_exec_sound();
+        c.bus.tick_exec_sound(&mut c.cpu);
+        c.bus.tick_exec_sound(&mut c.cpu);
         assert_eq!(c.bus.scratch_ram[0x48], 70);
         assert_eq!(c.bus.scratch_ram[0x49], 0x04);
         assert_eq!(c.bus.system_ram[0x015F], 0x5103);
 
         // Advance through 70 + 2 frames into rest ($0004): must stay silent for 8 frames.
         for _ in 0..72 {
-            c.bus.tick_exec_sound();
+            c.bus.tick_exec_sound(&mut c.cpu);
         }
         assert_eq!(c.bus.scratch_ram[0x48], 8);
         assert_eq!(c.bus.psg.read(11), 0);
@@ -934,13 +934,13 @@ mod tests {
 
         // Test SFX opcodes 0x5 (ch==3), 0x0F (noise sweep), 0x3 (2-word alignment) + 0x0CF.
         c.bus.exec_start_sfx(0x5120, 0x80, 0, true);
-        c.bus.tick_exec_sound(); // startup delay
-        c.bus.tick_exec_sound(); // executes 03F5, 000F 03FF, waits 1 on 002B
+        c.bus.tick_exec_sound(&mut c.cpu); // startup delay
+        c.bus.tick_exec_sound(&mut c.cpu); // executes 03F5, 000F 03FF, waits 1 on 002B
         assert_eq!(c.bus.psg.read(11), 0x0F);
         assert_eq!(c.bus.psg.read(12), 0x0F);
         assert_eq!(c.bus.psg.read(13), 0x0F);
         assert_eq!(c.bus.scratch_ram[0x51], 0xFF);
-        c.bus.tick_exec_sound(); // executes 0035, 00C3 03A0, 00CF end
+        c.bus.tick_exec_sound(&mut c.cpu); // executes 0035, 00C3 03A0, 00CF end
         assert_eq!(c.bus.psg.read(11), 0);
         assert_eq!(c.bus.psg.read(12), 0);
         assert_eq!(c.bus.psg.read(13), 0);
@@ -1376,5 +1376,134 @@ mod tests {
         assert!(c.bus.gram[60 * 8..61 * 8].iter().all(|&b| b == 0x55));
         assert!(c.bus.gram[61 * 8..62 * 8].iter().all(|&b| b == 0x77));
         assert_eq!(c.bus.stic.regs[16], 0x09E2);
+    }
+
+    #[test]
+    fn exec_secondary_header_1041_pulr_siblings_and_tolerance_routines() {
+        use iv_cp1610::Bus as _;
+        let mut words = vec![0u16; 4096];
+        // Primary header at $5000.
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+        words[0x0040] = 0x00AF; // JR R5
+
+        // Secondary header at $5200 (MOB GRAM table at $5214 = $5200 + $14).
+        words[0x0204] = 0x50;
+        words[0x0205] = 0x52; // MAIN = $5250
+        words[0x020A] = 0x30;
+        words[0x020B] = 0x52; // title = $5230
+        words[0x020C] = 0x0080; // post-title hook
+        words[0x0213] = 0x0005; // border color 5
+        words[0x0214] = 0x0190; // custom MOB 0 card 50
+        words[0x0230] = 83;
+        words[0x0231] = 0;
+        // Post-title hook at $5232: ADDI #3, R5; JR R5 (skip title to $5250).
+        words[0x0232] = 0x02FD;
+        words[0x0233] = 0x0003;
+        words[0x0234] = 0x00AF;
+        words[0x0250] = 0x00AF;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // $1041 with R0 = $5214 (hdr + $14) must parse $5200 and store $5214 in $02F0.
+        c.cpu.r[0] = 0x5214;
+        c.cpu.set_pc(0x1041);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.bus.system_ram[0x00F0], 0x5214);
+        assert_eq!(c.bus.exec_state.header.program_start, 0x5250);
+        assert_eq!(c.bus.exec_state.header.mob_gram_card(0), 50);
+
+        // $1739 / $1742 return via PULR R7 (not JR R5).
+        c.bus.write(c.cpu.r[6], 0x5250);
+        c.cpu.r[6] = c.cpu.r[6].wrapping_add(1);
+        c.cpu.r[0] = 2;
+        c.cpu.r[1] = 0x1234;
+        c.cpu.r[4] = 0x0200;
+        c.cpu.r[5] = 0xDEAD;
+        c.cpu.set_pc(0x1742);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.pc(), 0x5250);
+        assert_eq!(c.bus.system_ram[0], 0x1234);
+        assert_eq!(c.bus.system_ram[1], 0x1234);
+
+        // $16FC pops target $2414 and return PC $5250, testing (ox=$38, oy=$18) within tol $2010.
+        c.bus.write(c.cpu.r[6], 0x5250);
+        c.cpu.r[6] = c.cpu.r[6].wrapping_add(1);
+        c.bus.write(c.cpu.r[6], 0x2414);
+        c.cpu.r[6] = c.cpu.r[6].wrapping_add(1);
+        c.cpu.r[2] = 0x0038;
+        c.cpu.r[3] = 0x0018;
+        c.cpu.r[4] = 0x2010;
+        c.cpu.set_pc(0x16FC);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.pc(), 0x5250);
+        assert!(c.cpu.flag_c);
+        assert_eq!(c.cpu.r[4], 0x000C);
+        assert_eq!(c.cpu.r[5], 0x000C);
+
+        // $16E9 sets bit 14 of [R1], pops R1 then R0, and returns via JR R5.
+        c.bus.system_ram[0x011D] = 0x1800;
+        c.bus.write(c.cpu.r[6], 0x0007); // saved R0
+        c.cpu.r[6] = c.cpu.r[6].wrapping_add(1);
+        c.bus.write(c.cpu.r[6], 0x031D); // saved R1
+        c.cpu.r[6] = c.cpu.r[6].wrapping_add(1);
+        c.cpu.r[0] = 14;
+        c.cpu.r[1] = 0x031D;
+        c.cpu.r[5] = 0x5250;
+        c.cpu.set_pc(0x16E9);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.bus.system_ram[0x011D], 0x5800);
+        assert_eq!(c.cpu.r[0], 0x0007);
+        assert_eq!(c.cpu.r[1], 0x031D);
+        assert_eq!(c.cpu.pc(), 0x5250);
+    }
+
+    #[test]
+    fn exec_sfx_077_native_callback_and_3cf_keep_playing() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+        words[0x0040] = 0x00AF;
+
+        // SFX script at $5100: mixer $36 (369), native callback $5120 (077 020 051),
+        // vol A = 13 (345), fire-and-forget end (3CF, must NOT silence PSG).
+        words[0x0100] = 0x0369;
+        words[0x0101] = 0x0077;
+        words[0x0102] = 0x0020;
+        words[0x0103] = 0x0051;
+        words[0x0104] = 0x0345;
+        words[0x0105] = 0x03CF;
+
+        // Native CP1610 callback at $5120 (like Biplanes $5FF3): writes $50 to [R3] ($01F0)
+        // and $03 to [R3+4] ($01F4), then returns via PULR R7.
+        words[0x0120] = 0x02B8; // MVII #$50, R0
+        words[0x0121] = 0x0050;
+        words[0x0122] = 0x0258; // MVO@ R0, R3 ($01F0)
+        words[0x0123] = 0x02FB; // ADDI #4, R3
+        words[0x0124] = 0x0004;
+        words[0x0125] = 0x02B8; // MVII #$03, R0
+        words[0x0126] = 0x0003;
+        words[0x0127] = 0x0258; // MVO@ R0, R3 ($01F4)
+        words[0x0128] = 0x02B7; // PULR R7
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.bus.exec_start_sfx(0x5100, 0x10, 0, true);
+        c.bus.tick_exec_sound(&mut c.cpu); // initial delay 2 -> 1
+        c.bus.tick_exec_sound(&mut c.cpu); // executes script through 3CF
+
+        assert_eq!(c.bus.psg.read(0), 0x50);
+        assert_eq!(c.bus.psg.read(4), 0x03);
+        assert_eq!(c.bus.psg.read(8), 0x36);
+        assert_eq!(c.bus.psg.read(11), 0x0D);
+        assert_eq!(c.bus.scratch_ram[0x49], 0);
     }
 }

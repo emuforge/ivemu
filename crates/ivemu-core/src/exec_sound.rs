@@ -14,9 +14,10 @@
 //! - `$035F`: active 16-bit sound/music script pointer
 #![forbid(unsafe_code)]
 
-use iv_cp1610::Bus as CpuBus;
+use iv_cp1610::{Bus as CpuBus, Cp1610};
 
 use crate::bus::Bus;
+use crate::exec;
 
 /// Synthetic idle/end script address stored in `$035F` when playback finishes.
 pub const SOUND_IDLE_PTR: u16 = 0x1A93;
@@ -87,7 +88,7 @@ impl Bus {
     }
 
     /// Advances the EXEC sound/music sequencer by one frame (`$1ABD` and VBlank ISR).
-    pub(crate) fn tick_exec_sound(&mut self) {
+    pub(crate) fn tick_exec_sound(&mut self, cpu: &mut Cp1610) {
         let mode = self.scratch_ram[0x49];
         if mode == 0 {
             self.scratch_ram[0x48] = self.scratch_ram[0x48].wrapping_sub(1);
@@ -100,7 +101,7 @@ impl Bus {
         }
 
         match mode {
-            0x0C => self.tick_sfx_bytecode(),
+            0x0C => self.tick_sfx_bytecode(cpu),
             0x02 | 0x04 | 0x06 | 0x08 | 0x0A => self.tick_music_player(mode),
             _ => {
                 self.scratch_ram[0x48] = self.scratch_ram[0x48].wrapping_sub(1);
@@ -148,7 +149,7 @@ impl Bus {
     }
 
     /// Steps EXEC's mode `$0C` sound-effect bytecode interpreter (`$035F`).
-    fn tick_sfx_bytecode(&mut self) {
+    fn tick_sfx_bytecode(&mut self, cpu: &mut Cp1610) {
         // Initial 2-frame startup delay stored in $0148.
         if self.scratch_ram[0x48] > 1 {
             self.scratch_ram[0x48] -= 1;
@@ -350,11 +351,15 @@ impl Bus {
                         }
                     }
                 }
-                // Opcode 0x7: either 1-word envelope channel enable (`w & 0x3F == 0x37`: bits 7,
-                // 8, 9 enable PSG hardware envelope `$30` on channels A, B, C, verified in Frogger
-                // `$591C`/`$5946`) or 3-word loop/jump target bidecle.
+                // Opcode 0x7:
+                // - `(w & 0x7F) == 0x37`: 1-word envelope channel enable (`0B7`..`3B7`: bits 7, 8,
+                //   9 enable PSG hardware envelope `$30` on channels A, B, C, verified in Frogger
+                //   `$591C`/`$5946`, Biplanes `$5FB4`, Armor Battle `$5E33`).
+                // - `(w & 0x7F) == 0x77`: 3-word native CP1610 callback (`077 lo hi`, verified in
+                //   Biplanes `$5FD2` -> `$5FF3` and BurgerTime `$6BB5` -> `$6F02`); passes `R4 =
+                //   ptr` and resumes bytecode at `ptr = cpu.r[4]` after `PULR R7`.
                 0x7 => {
-                    if (w & 0x003F) == 0x0037 {
+                    if (w & 0x007F) == 0x0037 {
                         if (w & 0x0080) != 0 {
                             self.write_psg(11, 0x30);
                         }
@@ -365,6 +370,30 @@ impl Bus {
                             self.write_psg(13, 0x30);
                         }
                         self.write_psg(9, self.psg.read(9).max(1));
+                    } else if (w & 0x007F) == 0x0077 {
+                        let target = exec::read_bidecle(|a| self.read(a), ptr);
+                        ptr = ptr.wrapping_add(2);
+                        if target >= 0x4800 && self.cartridge.is_mapped(target) {
+                            let saved_cpu = cpu.clone();
+                            let ret_sp = cpu.r[6];
+                            self.write(ret_sp, exec::SFX_CB_RETURN);
+                            cpu.r[6] = ret_sp.wrapping_add(1);
+                            cpu.r[3] = 0x01F0;
+                            cpu.r[4] = ptr;
+                            cpu.r[5] = exec::SFX_CB_RETURN;
+                            cpu.set_pc(target);
+                            cpu.flag_i = false;
+                            for _ in 0..512 {
+                                if cpu.pc() == exec::SFX_CB_RETURN {
+                                    break;
+                                }
+                                if self.try_exec_trap(cpu).is_none() {
+                                    let _ = cpu.step(self);
+                                }
+                            }
+                            ptr = cpu.r[4];
+                            *cpu = saved_cpu;
+                        }
                     } else {
                         ptr = ptr.wrapping_add(2);
                     }
@@ -428,10 +457,11 @@ impl Bus {
                         break;
                     }
                     0x00CF => {
-                        // Bit 9 (`0x2CF`, verified in Frogger `$5924`/`$5949`, Body Slam `$A1C3`)
-                        // silences the PSG; `0x0CF` (Fathom, Biplanes, Las Vegas Poker) leaves PSG
-                        // latched so hardware envelopes decay naturally.
-                        if (w & 0x0200) != 0 {
+                        // `0x2CF` (`(w & 0x0300) == 0x0200`, verified in Frogger `$5924`/`$5949`,
+                        // Body Slam `$A1C3`, Biplanes `$5FDE`) silences the PSG; `0x0CF`/`0x1CF`/
+                        // `0x3CF` (Biplanes `$5FB4`/`$5FD2`/`$5FE8`, Armor Battle `$5E6E`, Fathom,
+                        // Las Vegas Poker) leave the PSG latched so engines and envelopes ring out.
+                        if (w & 0x0300) == 0x0200 {
                             self.exec_silence_psg();
                         }
                         self.scratch_ram[0x46] = 0;

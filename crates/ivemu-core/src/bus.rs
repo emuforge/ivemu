@@ -184,8 +184,12 @@ impl Bus {
                 | 0x1154
                 | 0x11E6
                 | 0x11FA
+                | 0x12AE
+                | 0x12CA
                 | 0x141C
                 | 0x1477
+                | 0x14B7
+                | 0x14C3
                 | 0x14F1
                 | 0x14F2
                 | 0x1523
@@ -209,8 +213,11 @@ impl Bus {
                 | 0x16D5
                 | 0x16D6
                 | 0x16DB
+                | 0x16DE
                 | 0x16E6
+                | 0x16E9
                 | 0x16F7
+                | 0x16FC
                 | 0x170F
                 | 0x1730
                 | 0x1731
@@ -243,6 +250,7 @@ impl Bus {
                 | 0x1838
                 | 0x1839
                 | 0x1844
+                | 0x1853
                 | 0x1867
                 | 0x1868
                 | 0x186C
@@ -253,6 +261,7 @@ impl Bus {
                 | 0x18AD
                 | 0x18C5
                 | 0x18C6
+                | 0x18EA
                 | 0x18FF
                 | 0x1910
                 | 0x1937
@@ -290,6 +299,7 @@ impl Bus {
                 | 0x1DF8
                 | 0x1DFB
                 | 0x1E23
+                | 0x1EAD
                 | 0x1EB4
                 | 0x1EBD
                 | 0x1EBE
@@ -396,6 +406,34 @@ impl Bus {
             // table pointer is in `R0` (or `$02F0`), so `hdr_base = ptr - $14`. Proven by Bump 'n'
             // Jump (`$54AC` -> `$5498`), Rocky & Bullwinkle (`$56D0` -> `$56BC`), Factor Fun, and
             // Math Master.
+            exec::PROC_DRAIN_RETURN => {
+                // Drain remaining queued object/process callbacks for a `$17D5`/`$11FA` caller,
+                // then pop the caller's return address via `PULR R7`.
+                if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    cpu.r[0] = r0;
+                    cpu.r[1] = r1;
+                    cpu.r[2] = r2;
+                    cpu.r[3] = r3;
+                    cpu.r[5] = exec::PROC_DRAIN_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else if let Some(cb) = self.exec_state.pop_pending_proc() {
+                    cpu.r[0] = 0;
+                    cpu.r[1] = 0;
+                    cpu.r[2] = 0;
+                    cpu.r[5] = exec::PROC_DRAIN_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                }
+                Some(24)
+            }
             0x1041 => {
                 let ptr = if cpu.r[0] >= 0x4814 && self.cartridge.is_mapped(cpu.r[0]) {
                     cpu.r[0]
@@ -615,12 +653,92 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(128)
             }
-            // $11FA / $17D5: EXEC per-frame STIC/MOB & engine tick called from custom loops
-            // (proven by Armor Battle, Loco-Motion, Motocross, Mind Strike).
+            // $11FA / $17D5: EXEC per-frame object-callback (`$11FA`) and `$5002` process-table
+            // (`$17D5`) dispatchers called from custom game main loops (instead of idling in
+            // `$1FEC`). Drains queued callbacks synchronously via `PROC_DRAIN_RETURN` without
+            // clobbering STIC registers outside VBlank. Boundary-verified against Armor Battle,
+            // Loco-Motion, Motocross, and Mind Strike.
             0x11FA | 0x17D5 => {
-                self.sync_exec_mobs();
-                exec::return_r5(cpu);
+                let ret_pc = cpu.r[5];
+                if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    self.write(cpu.r[6], ret_pc);
+                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    cpu.r[0] = r0;
+                    cpu.r[1] = r1;
+                    cpu.r[2] = r2;
+                    cpu.r[3] = r3;
+                    cpu.r[5] = exec::PROC_DRAIN_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else if pc == 0x17D5
+                    && let Some(cb) = self.exec_state.pop_pending_proc()
+                {
+                    self.write(cpu.r[6], ret_pc);
+                    cpu.r[6] = cpu.r[6].wrapping_add(1);
+                    cpu.r[0] = 0;
+                    cpu.r[1] = 0;
+                    cpu.r[2] = 0;
+                    cpu.r[5] = exec::PROC_DRAIN_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(64)
+            }
+            // $12AE: Test whether EXEC MOB at `R1` is within tolerance `R4 = (tol_x<<8 | tol_y)`
+            // of target `R2 = (tx<<8 | ty)`. If inside, stops the object (`[R1 + 4] = 0`), sets
+            // `C = 1`, `R0 = 0`, `R3 = R2`, `R4 = R1 + 4`; if outside, clears `C = 0`, sets
+            // `R0 = R3 = R2`, `R4 = tol_y - |dy|` (or `tol_y`), `R5 = tol_x - |dx|`.
+            // Boundary-verified against BattleTanks and Racing Cars.
+            0x12AE => {
+                let ret_pc = cpu.r[5];
+                let base = cpu.r[1];
+                let ox = i32::from(self.read(base.wrapping_add(2)) >> 8);
+                let oy = i32::from(self.read(base.wrapping_add(3)) >> 8);
+                let tx = i32::from((cpu.r[2] >> 8) & 0xFF);
+                let ty = i32::from(cpu.r[2] & 0xFF);
+                let tol_x = i32::from((cpu.r[4] >> 8) & 0xFF);
+                let tol_y = i32::from(cpu.r[4] & 0xFF);
+                let rem_x = tol_x - (ox - tx).abs();
+                let rem_y = tol_y - (oy - ty).abs();
+                cpu.r[3] = cpu.r[2];
+                if rem_x >= 0 && rem_y >= 0 {
+                    let vel_addr = base.wrapping_add(4);
+                    self.write(vel_addr, 0);
+                    cpu.r[0] = 0;
+                    cpu.r[4] = vel_addr;
+                    cpu.flag_c = true;
+                    cpu.flag_s = false;
+                    cpu.flag_z = true;
+                } else {
+                    cpu.r[0] = cpu.r[2];
+                    cpu.r[4] = rem_y as u16;
+                    cpu.r[5] = rem_x as u16;
+                    cpu.flag_c = false;
+                    cpu.flag_s = rem_x < 0;
+                    cpu.flag_z = false;
+                }
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(64)
+            }
+            // $12CA: Stop EXEC object velocity word at `R2` (`[R2] = 0`), setting `R0 = 0`,
+            // `R4 = R2`, `C = 1`, `Z = 1`. Boundary-verified against NBA Basketball.
+            0x12CA => {
+                let addr = cpu.r[2];
+                if (0x031D..=0x035C).contains(&addr) {
+                    self.write(addr, 0);
+                }
+                cpu.r[0] = 0;
+                cpu.r[4] = addr;
+                cpu.flag_c = true;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
+                exec::return_r5(cpu);
+                Some(48)
             }
             // $141C: Activate/recompute EXEC object `R0 & 7` (marks word 5 bit 15 when an
             // animation/timer word is non-zero). Boundary-verified against BurgerTime.
@@ -643,6 +761,32 @@ impl Bus {
                 cpu.flag_z = cpu.r[1] == 0;
                 exec::return_r5(cpu);
                 Some(42)
+            }
+            // $14B7 / $14C3: Blocking wait for any hand-controller press (`$01FE` right or `$01FF`
+            // left non-idle). Spins at `pc` with interrupts enabled while both controllers are idle
+            // (`$FF`), then returns with `R0`/`R1` holding controller bytes and `R2 = $01FE`,
+            // `R3 = $01FF`. Boundary-verified against Tower of Doom, Zaxxon, Thunder Castle, and
+            // Mr. BASIC.
+            0x14B7 | 0x14C3 => {
+                let p0 = self.read(0x01FF) & 0x00FF;
+                let p1 = self.read(0x01FE) & 0x00FF;
+                cpu.r[2] = 0x01FE;
+                cpu.r[3] = 0x01FF;
+                if p0 == 0x00FF && p1 == 0x00FF {
+                    cpu.r[0] = 0x00FF;
+                    cpu.r[1] = 0x00FF;
+                    cpu.set_pc(pc);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(64)
+                } else {
+                    cpu.r[0] = p0;
+                    cpu.r[1] = p1;
+                    cpu.flag_s = false;
+                    cpu.flag_z = false;
+                    exec::return_r5(cpu);
+                    Some(64)
+                }
             }
             // $14F1 / $14F2 / $1523: EXEC hand-controller scanner, debounce (`$011F`/`$0120`,
             // `$0123`/`$0124`), and synchronous `$035D` callback dispatch. `$14F1` returns via
@@ -934,6 +1078,20 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(44)
             }
+            // $16DE: Clear bit `(R0 & 15)` in `[R1]`, then restore `R1` and `R0` from the stack
+            // (`PULR R1; PULR R0`) and return via `JR R5`. Boundary-verified against NHL Hockey.
+            0x16DE => {
+                let addr = cpu.r[1];
+                let mask = 1u16 << (cpu.r[0] & 0x0F);
+                let val = self.read(addr) & !mask;
+                self.write(addr, val);
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[1] = self.read(cpu.r[6]);
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[0] = self.read(cpu.r[6]);
+                exec::return_r5(cpu);
+                Some(48)
+            }
             // $16E6: Set bit `(R0 & 15)` in memory word whose address is inline at `[R5++]`.
             // Boundary-verified against B-17 Bomber (`R0 = 13` setting bit 13 of BACKTAB) and
             // Lock 'N' Chase (`R0 = 15` setting bit 15 of `$031D`).
@@ -945,6 +1103,20 @@ impl Bus {
                 self.write(addr, val);
                 exec::return_r5(cpu);
                 Some(44)
+            }
+            // $16E9: Set bit `(R0 & 15)` in `[R1]`, then restore `R1` and `R0` from the stack
+            // (`PULR R1; PULR R0`) and return via `JR R5`. Boundary-verified against NFL Football.
+            0x16E9 => {
+                let addr = cpu.r[1];
+                let mask = 1u16 << (cpu.r[0] & 0x0F);
+                let val = self.read(addr) | mask;
+                self.write(addr, val);
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[1] = self.read(cpu.r[6]);
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[0] = self.read(cpu.r[6]);
+                exec::return_r5(cpu);
+                Some(48)
             }
             // $16F7: Test whether EXEC MOB at `R1` is within tolerance `R4 = (dx<<8 | dy)` of
             // target `R2 = (x0<<8 | y0)`, setting Carry (`C=1`) if inside. Proven by Astrosmash,
@@ -960,6 +1132,41 @@ impl Bus {
                 cpu.flag_c = (ox - tx).abs() <= dx && (oy - ty).abs() <= dy;
                 exec::return_r5(cpu);
                 Some(48)
+            }
+            // $16FC: Pop packed target `(tx<<8 | ty)` from the stack and test whether `(ox=R2,
+            // oy=R3)` is within tolerance `R4 = (tol_x<<8 | tol_y)`, setting `C=1` if inside,
+            // `R0 = R2 = R3 = target`, `R5 = tol_x - |ox - tx|`, `R4 = tol_y - |oy - ty|` (or
+            // `tol_y` if X failed), then returning via `PULR R7`. Boundary-verified bit-for-bit
+            // against B-17 Bomber and Tennis.
+            0x16FC => {
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                let target = self.read(cpu.r[6]);
+                let ox = i32::from(cpu.r[2] & 0xFF);
+                let oy = i32::from(cpu.r[3] & 0xFF);
+                let tx = i32::from((target >> 8) & 0xFF);
+                let ty = i32::from(target & 0xFF);
+                let tol_x = i32::from((cpu.r[4] >> 8) & 0xFF);
+                let tol_y = i32::from(cpu.r[4] & 0xFF);
+                let rem_x = tol_x - (ox - tx).abs();
+                let rem_y = tol_y - (oy - ty).abs();
+                cpu.r[0] = target;
+                cpu.r[2] = target;
+                cpu.r[3] = target;
+                cpu.r[5] = rem_x as u16;
+                if rem_x < 0 {
+                    cpu.r[4] = tol_y as u16;
+                    cpu.flag_c = false;
+                    cpu.flag_s = true;
+                } else {
+                    cpu.r[4] = rem_y as u16;
+                    cpu.flag_c = rem_y >= 0;
+                    cpu.flag_s = rem_y < 0;
+                }
+                cpu.flag_z = false;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(64)
             }
             // $170F: Test whether EXEC MOB at `R1` is within tolerance `R4 = (tol_x<<8 | tol_y)` of
             // EXEC MOB index `R3 & 7`, setting Carry (`C=1`) if inside and returning `R0 = R2 = R3`,
@@ -1367,6 +1574,26 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(80)
             }
+            // $1853: Fill `R0` words starting at `R4` with `R3`, clearing `R0`, advancing `R4` by
+            // `count`, and leaving `R5 = R3`. Boundary-verified against Dragonfire and Safecracker.
+            0x1853 => {
+                let ret_pc = cpu.r[5];
+                let count = cpu.r[0];
+                let val = cpu.r[3];
+                let mut dst = cpu.r[4];
+                for _ in 0..count {
+                    self.write(dst, val);
+                    dst = dst.wrapping_add(1);
+                }
+                cpu.r[0] = 0;
+                cpu.r[4] = dst;
+                cpu.r[5] = val;
+                cpu.flag_s = false;
+                cpu.flag_z = true;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(20 + u32::from(count) * 16)
+            }
             // $1867 / $1868: Write NUL-terminated string at R1 to BACKTAB R4 with `R3 |= $8000`
             // (preserving R1, clearing R0, leaving R5 pointing past the NUL terminator). `$1867`
             // returns via `JR R5`; `$1868` skips `PSHR R5` and returns via `PULR R7`.
@@ -1476,6 +1703,27 @@ impl Bus {
                     exec::return_r5(cpu);
                 }
                 Some(120)
+            }
+            // $18EA: Write single digit `R0` (`0..9`) to BACKTAB `[R4++]` with base attribute
+            // `R3 & !$0080` (`(R3 & !$0080) | ((R0 & 0xF) << 3)`), suppressing leading zero when
+            // `R2 != 0`, clearing `R0` and `R2`, and returning via `PULR R7`. Boundary-verified
+            // against Thunder Castle.
+            0x18EA => {
+                let digit = cpu.r[0] & 0x000F;
+                let base_attr = cpu.r[3] & !0x0080;
+                let card_word =
+                    if digit == 0 && cpu.r[2] != 0 { base_attr } else { base_attr | (digit << 3) };
+                self.write(cpu.r[4], card_word);
+                cpu.r[4] = cpu.r[4].wrapping_add(1);
+                cpu.r[0] = 0;
+                cpu.r[2] = 0;
+                cpu.r[1] = cpu.r[1].wrapping_sub(1);
+                cpu.flag_s = false;
+                cpu.flag_z = true;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(64)
             }
             // $18FF / $1910: Get R0-digit number (1..=4) from keypad, echo to BACKTAB R1 with
             // attribute in R2 ($1910) or R3 ($18FF), returning value in R0.
@@ -1750,7 +1998,7 @@ impl Bus {
             // $1ABD: EXEC per-frame sound/music sequencer update (`JR R5`). Boundary-verified
             // against AD&D, Mission X, Astrosmash, Popeye, Lock 'N' Chase, and Star Wars.
             0x1ABD => {
-                self.tick_exec_sound();
+                self.tick_exec_sound(cpu);
                 cpu.r[0] = u16::from(self.scratch_ram[0x48]);
                 cpu.r[1] = 0x0148;
                 exec::return_r5(cpu);
@@ -1967,6 +2215,16 @@ impl Bus {
                 cpu.flag_z = root == 0;
                 exec::return_r5(cpu);
                 Some(160)
+            }
+            // $1EAD: Sound status check (`JSR R4, $1EAD`) returning active sound mode `$0149` in
+            // `R1` via `JR R4`. Boundary-verified against Bomb Squad and Kool-Aid Man.
+            0x1EAD => {
+                cpu.r[1] = u16::from(self.scratch_ram[0x49]);
+                cpu.flag_s = false;
+                cpu.flag_z = cpu.r[1] == 0;
+                cpu.set_pc(cpu.r[4]);
+                cpu.interruptible = true;
+                Some(32)
             }
             // $1EB4 / $1EBD / $1EBE / $1EC4 / $1ED5: Built-in EXEC sound effects (buzz, 3-chord
             // chime, short beep) starting our synthesized PSG presets via `exec_start_sfx`. `$1EBE`
@@ -2329,7 +2587,7 @@ impl Bus {
         match self.exec_state.phase {
             ExecPhase::TitleScreen => {
                 // Keep EXEC sound/music ticking during title screens (Frogger, Carnival, etc.).
-                self.tick_exec_sound();
+                self.tick_exec_sound(cpu);
                 let left = self.input.left.to_port_byte();
                 let right = self.input.right.to_port_byte();
                 let prev_left = self.exec_state.prev_left;
@@ -2351,7 +2609,7 @@ impl Bus {
                 let rng = self.exec_state.next_rng();
                 self.system_ram[0x015E] = rng;
                 self.sync_exec_mobs();
-                self.tick_exec_sound();
+                self.tick_exec_sound(cpu);
                 if self.exec_state.sub_tick == 0 {
                     self.tick_exec_procs();
                 }

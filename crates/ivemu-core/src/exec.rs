@@ -34,9 +34,15 @@ pub const TITLE_IDLE_LOOP: u16 = 0x1FE8;
 pub const EXEC_MAIN_LOOP: u16 = 0x1FEC;
 /// Return trampoline after an EXEC-invoked game callback (`JR R5`).
 pub const CALLBACK_RETURN: u16 = 0x1FF0;
+/// Return trampoline after a synchronous callback dispatched by `$17D5` / `$11FA` from a custom
+/// game main loop: drains remaining queued callbacks, then returns to the caller via `PULR R7`.
+pub const PROC_DRAIN_RETURN: u16 = 0x1FF1;
 /// Native CP1610 single-word `PULR R7` return trampoline used by `$14F1` / `$152F` when
 /// dispatching a `$035D` hand-controller callback directly from a caller's context.
 pub const POP_R7_RETURN: u16 = 0x1FF2;
+/// Sentinel return address pushed on the stack when executing a native CP1610 callback invoked
+/// by SFX bytecode opcode `0x077` (e.g. Biplanes `$5FF3`, BurgerTime `$6F02`).
+pub const SFX_CB_RETURN: u16 = 0x1FF3;
 /// Native CP1610 epilogue for `$17C1` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R7`).
 pub const RESTORE_R1_R4: u16 = 0x1FF4;
 /// Native CP1610 epilogue for `$17C0` (`PULR R4; PULR R3; PULR R2; PULR R1; PULR R0; PULR R7`).

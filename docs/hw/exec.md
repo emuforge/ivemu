@@ -36,8 +36,12 @@ handlers so cartridges see the exact CPU stack, interrupt, and RAM conventions t
   - `$1FEC` to `$1FEE`: EXEC game-engine main dispatch loop (`EIS; B $1FEC`).
   - `$1FF0`: callback return point (drains queued input, object, and process callbacks before
     returning to `$1FEC`).
-  - `$1FF2`: native `PULR R7` trampoline used by synchronous `$14F1` / `$152F` hand-controller
-    callbacks so nested game loops resume at their original `R5` return address.
+  - `$1FF1`: synchronous callback-drain trampoline used by `$11FA` and `$17D5` so custom game loops
+    drain queued EXEC object and process callbacks and return to their caller (`PULR R7`).
+  - `$1FF2`: native `PULR R7` trampoline used by synchronous `$14F1` / `$14F2` / `$1523` / `$152F`
+    hand-controller callbacks so nested game loops resume at their original return address.
+  - `$1FF3`: native CP1610 callback return sentinel for mode-`$0C` SFX `0x077` callbacks (resumes
+    SFX bytecode at `R4` after the game callback exits via `PULR R7`).
   - `$1FF4` to `$1FFF`: native CP1610 register-restore epilogues (`PULR R4..R1; PULR R7` and
     `PULR R4..R0; PULR R7`) pushed by `$17C1` and `$17C0`.
 - **Main-context callback dispatch:** title exit (`$1FE8`) and periodic process, object, and
@@ -70,7 +74,7 @@ observe the expected addresses:
 | `$014A` | 1 byte | SFX bytecode wait countdown |
 | `$014B` to `$0154` | 10 bytes | Tone sweep, vibrato, and noise sweep delta state (`$0151` = noise sweep) |
 | `$0159` | 1 byte | Caller `R0` parameter passed into `$1607`/`$160A`/`$1EB4`/`$1EC4`/`$1ED5` |
-| `$02F0` | 1 word | Active cartridge header base address (`$5000`; re-bootable via `$1041`) |
+| `$02F0` | 1 word | Pointer to active header's MOB GRAM table (`hdr_base + $14`, initially `$5014`; re-bootable via `$1041`) |
 | `$02F1` to `$031C` | 44 words | CP1610 call stack (`R6` starts at `$02F1`, post-increment on push) |
 | `$031D` to `$035C` | 64 words | 8 x 8-word EXEC MOB records (`+0` attr, `+1` desc ptr, `+2` X 8.8, `+3` Y 8.8, `+4` velocity, `+5` anim/flags, `+6` step/timer count, `+7` homing target) |
 | `$035D` | 1 word | Hand-controller dispatch table pointer (`[disc, keypad, action]` bidecles) |
@@ -82,14 +86,16 @@ observe the expected addresses:
 ### 1. Boot sequence and cartridge header parsing
 
 1. At reset (`$1000`), EXEC clears Scratchpad RAM, System RAM, and GRAM, resets the STIC, silences
-   the PSG (`R8 = $3F`), sets `$02F0 = $5000`, `R6 = $02F1`, `$0100/$0101 = $1026`, and `$0102 = 3`.
+   the PSG (`R8 = $3F`), sets `$02F0 = $5014` (`$5000 + $14`), `R6 = $02F1`, `$0100/$0101 = $1026`,
+   and `$0102 = 3`.
 2. EXEC checks early direct-boot hooks:
    - If `$4800` is mapped and neither `$0000` nor `$FFFF`, it calls `$4800` directly.
    - If `$7000` is mapped and either `$5000` is unmapped or `$7000` starts with a single `DIS`
      (`$0003`) followed by a non-`$0003` opcode (the Atarisoft and ECS-style direct-boot signature),
      it enters `$7000` directly.
 3. Otherwise it parses the `$5000` to `$501B` cartridge header (also callable at runtime via `$1041`
-   using the header address in `$02F0`):
+   with `R0` or `$02F0` pointing to `secondary_hdr + $14`, as used by Bump 'n' Jump, Rocky &
+   Bullwinkle, and multi-game educational cartridges):
    - `$5000/$5001`: MOB picture base (`mob_pic_base`)
    - `$5002/$5003`: periodic process table pointer (`process_table`)
    - `$5004/$5005`: program start address (`MAIN`)
@@ -214,10 +220,13 @@ EXEC drives the AY-3-8914 PSG at 60 Hz (`$1AAD` / `$1ABD` / VBlank ISR) in two m
     - `0x1`: tone sweep / vibrato delta updates (`$014B` to `$0150`).
     - `0x3`: 2-word command skipped cleanly without corrupting stream alignment.
     - `0x5`: channel volume (`ch = 0..2`, or `ch = 3` setting all three channels simultaneously).
-    - `0x7`: mixer / envelope enable (`0x37` enables envelope bit 4 on channels and writes `R10`).
+    - `0x7`: mixer / envelope enable (`0x37` enables envelope bit 4 on channels and writes `R10`;
+      `0x77` invokes a native CP1610 callback bidecle `(lo, hi)` with `R3 = $01F0` and `R4 = ptr`,
+      resuming SFX bytecode at the updated `R4` via `$1FF3` when the callback returns via `PULR R7`).
     - `0x9`/`0xB`: wait ticks (`$014A`) and delay commands.
     - `0xD`/`0xF`: 2-word noise sweep delta (`0x0F`, updating `$0151`), `0x4F`/`0x8F` timed waits,
-      and `0xCF`/`0x2CF` end-of-script (with `0x2CF` silencing PSG channels on exit).
+      and `0xCF`/`0x2CF`/`0x3CF` end-of-script (only `0x2CF`, where `(w & 0x0300) == 0x0200`,
+      silences PSG channels on exit; `0x0CF`/`0x1CF`/`0x3CF` let active tones and envelopes ring).
   - Built-in presets (`$1607`/`$160A` click, `$1EB4` buzz, `$1EBD`/`$1EC4` 3-chord chime, `$1ED5`
     beep, `$1F1B`/`$1F1D` 3-channel warble ring) run through the exact same interpreter, and `$1A83`
     silences PSG registers `$01F0` to `$01FD` without clearing `$0146`/`$0149`/`$014A`.
@@ -243,50 +252,55 @@ at entry and return without reading, disassembling, or copying any ROM bytes.
 
 | Address | Behavior |
 |---|---|
-| `$1041` | Re-parse header pointed to by `$02F0` and boot it |
+| `$1041` | Re-parse secondary header at `(R0 or $02F0) - $14` and boot it |
 | `$106C` | Skip title screen, clear MOBs, and launch `$5004` (`MAIN`) directly |
 | `$108F` | Enable interrupts and enter EXEC main loop (`$1FEC`) |
-| `$1126`, `$1127`, `$114E`, `$1150` | EXEC VBlank routine (`$1126` via `JR R5`; `$1127`/`$114E`/`$1150` tail-jumps via `PULR R7`) |
+| `$10BE` | Load `$5008` GRAM card-builder table from the active header and jump to `MAIN` |
+| `$1126`, `$1127`, `$1130`, `$114E`, `$1150` | EXEC VBlank routine (`$1126` via `JR R5`; `$1127`/`$1130`/`$114E`/`$1150` tail-jumps via `PULR R7`) |
 | `$1154` | Copy active EXEC MOB records to STIC `$0000` to `$001F` (`R1=2` -> 0..3, `R1=1` -> 4..7) and clear collision latches |
-| `$11FA`, `$17D5` | Per-frame EXEC MOB/STIC sync called from custom game loops |
+| `$11E6` | Run 20 Hz EXEC object motion/timer/collision step on custom ISR loops (`PULR R7`) |
+| `$11FA`, `$17D5` | Drain queued EXEC object and process callbacks synchronously via `$1FF1` (`PULR R7`) |
+| `$12AE`, `$12CA` | Box tolerance check stopping `[R1+4]` velocity (`$12AE`) and velocity zeroing `[R2] = 0` (`$12CA`) |
 | `$141C` | Activate/recompute EXEC object `R0 & 7` (marks `[base+5]` bit 15 when non-zero) |
 | `$1477` | Scaled velocity step: `delta = (R0 as i16) >> 5; R1 += delta; R0 = delta` |
-| `$14F1`, `$152F` | Hand-controller scanner, `$011F/$0120` debounce, and synchronous `$035D` callback dispatch (returning via `$1FF2` `PULR R7`) |
+| `$14B7`, `$14C3` | Blocking wait until hand-controller key/disc/action press (`$14B7` via `JR R5`, `$14C3` via `PULR R7`) |
+| `$14F1`, `$14F2`, `$1523`, `$152F` | Hand-controller scanner, `$011F/$0120` debounce, and synchronous `$035D` callback dispatch (`$14F2`/`$1523` via `PULR R7`) |
 | `$1607`, `$160A` | Built-in short click/tick sound effect (`$160E`, priority `$80`, envelope-decayed) |
 | `$1628`, `$1629`, `$1637`, `$163D` | 2x polar-to-Cartesian `(speed, dir16) -> (vx << 8) | vy` (`R1 = vy & $FF`, diagonal coeff `180`, symmetric rounding) |
 | `$1668`, `$1669`, `$166A` | Sign-extend low byte (`$1668`) or high byte (`$1669`/`$166A`) of `R0` to 16 bits |
 | `$1670` | Clamp signed `R0` to two inline `[lo, hi]` words at `[R5..R5+1]` |
 | `$167D`, `$169E` | Pseudo-random integer generators synced with `$035E` (`R0` bits / `0..R0`) |
 | `$16B2`, `$16B4` | Copy one (`$16B2`) or `R0` (`$16B4`) 8-word EXEC MOB records into `$031D` to `$035C` |
-| `$16CF`, `$16D5` | Set / clear bit `R0 & 7` in scratchpad `$011A` |
-| `$16DB`, `$16E6` | Clear / set 16-bit bit `R0 & 15` at inline address `[R5++]` |
-| `$16F7` | Object-in-box tolerance check (`R1` obj vs `R2` target, `R4` radius -> Carry) |
-| `$1730` to `$1742` | Memory copy (`COPYMEM`), clear (`CLRMEM`, preserving `R1`), and fill (`FILLMEM`) |
+| `$16CF`, `$16D0`, `$16D5`, `$16D6` | Set / clear bit `R0 & 7` in scratchpad `$011A` (`$16D0`/`$16D6` return via `PULR R7`) |
+| `$16DB`, `$16DE`, `$16E6`, `$16E9` | Clear / set 16-bit bit `R0 & 15` (`$16DB`/`$16E6` at inline `[R5++]`; `$16DE`/`$16E9` at `[R1]` with `PULR R1; PULR R0; JR R5`) |
+| `$16F7`, `$16FC`, `$170F` | Object-in-box tolerance checks (`$16F7` inline `R2` target, `$16FC` stacked target with `PULR R7`, `$170F` `[R1+7]` homing target) |
+| `$1730` to `$1742` | Memory copy (`COPYMEM`), clear (`CLRMEM`, preserving `R1`), and fill (`FILLMEM`); `$1731`/`$1739`/`$1742` tail-call via `PULR R7` |
 | `$1745` | Bitmask `R0 = 1 << (R0 & 15)` |
-| `$174F`, `$1757`, `$1758` | Pack `(R0, R1) -> R0` and unpack signed bytes `R0 -> (R0, R1)` (`$1758` tail-call via `PULR R7`) |
+| `$174F`, `$1757`, `$1758` | Pack `(R0, R1) -> R0` and unpack signed bytes `R0 -> (R0, R1)` (`$1758` via `JR R5`) |
 | `$1760`, `$1766`, `$176C`, `$1772`, `$1777`, `$17A3` | EXEC MOB helpers: descriptor, index, pointer, `(X, Y)` read, and distance |
 | `$1784`, `$178C` | Squared Euclidean distance `dx^2 + dy^2` |
 | `$17AE`, `$17B3`, `$17B4` | Deactivate single MOB (`[R1+1] = 0`) or all 8 MOBs |
 | `$17C0`, `$17C1` | Coroutine register-save prologues (`R0..R4` / `R1..R4`) with native CP1610 restore epilogue |
-| `$17FE`, `$181E`, `$1831`, `$1838`, `$1844` | Live 15-bit `$5002` process table management backed by `$0125` to `$0134` (init, start, countdown, stop, resume, and word-3 one-shot reload on expiry) |
-| `$1867`, `$186C`, `$1871`, `$187B` | Print NUL-terminated ASCII string from `R1` or inline `R5` to BACKTAB `R4` preserving all FG/BG attribute bits |
-| `$189E`, `$189F`, `$18AD`, `$18C5`, `$18C6` | Print unsigned decimal `R0` in `R1` digits at BACKTAB `R4` (left/right, zero/space padded, preserving `R4`) |
+| `$17FE`, `$181E`, `$181F`, `$1831`, `$1838`, `$1839`, `$1844` | Live 15-bit `$5002` process table management backed by `$0125` to `$0134` (`$181F`/`$1839` tail-call via `PULR R7`) |
+| `$1853` | Fill `R0` words at `[R4++]` with `R3` (returning via `JR R5`) |
+| `$1867`, `$1868`, `$186C`, `$1871`, `$187B` | Print NUL-terminated ASCII string from `R1` or inline `R5` to BACKTAB `R4` preserving all FG/BG attribute bits (`$1868` via `PULR R7`) |
+| `$189E`, `$189F`, `$18AD`, `$18C5`, `$18C6`, `$18EA` | Print unsigned decimal `R0` in `R1` digits at BACKTAB `R4` (`$18EA` prints single digit via `PULR R7`) |
 | `$18FF`, `$1910` | Keypad digit entry with BACKTAB echo |
 | `$1937` | EXEC keypad callback helper (`JR R5`) |
 | `$198D`, `$1992` | Convert between EXEC object index `0..7` (`R0`) and record base `$031D + idx*8` (`R1`) |
-| `$19A1`, `$19A3`, `$19A8`, `$19AD` | Homing velocity calculation (`isqrt` + signed half-divisor rounded division), step countdown `[+6]`, target `[+7]`, speed `$013B+idx` |
+| `$19A1`, `$19A3`, `$19A8`, `$19A9`, `$19AD`, `$19AE`, `$19B9`, `$19BB` | Homing velocity calculation (`isqrt` + signed half-divisor rounded division), step countdown `[+6]`, target `[+7]`, speed `$013B+idx` (`$19A9`/`$19AE` via `PULR R7`; `$19B9`/`$19BB` speed-in-`R2` variants) |
 | `$1A2F` | 16-direction compass angle from signed `(R0, R1)` using `1/4` and `3/4` slope thresholds (`(0, 0) -> 1`) |
 | `$1A5E`, `$1A61`, `$1A62`, `$1A71` | Slot-0 timer (`$1A5E`), blocking EXEC sleep (`$1A61` inline / `$1A62` `R0`, returning via `PULR R7`), and `$1A71` indirect trampoline (`PSHR R5` then jump to `[$0143/$0144]`, supporting both `word 3 = $80` one-shots and `word 3 = $00` periodic ticks) |
 | `$1A76` | Set sound priority `$0146 = R3 & $FF`, returning via `JR R4` |
 | `$1A83` | Silence PSG `$01F0` to `$01FD` (mixer `$38`) without clearing `$0146`/`$0149`/`$014A` (`R4 = $01FE`, `R5 = 0`) |
-| `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and music/SFX sequencer update (`exec_sound.rs`) |
+| `$1AA5`, `$1AAD`, `$1ABD` | Per-frame EXEC sound tick (`$1AA5` tail-call via `PULR R7`), pre-tick, and music/SFX sequencer update (`exec_sound.rs`) |
 | `$1AF4` | Read next EXEC music note word from `[$035F]`, advance `$035F`, and return 12-bit PSG period in `R0` and scaled duration in `R2` |
 | `$1B27`, `$1B5D`, `$1B95` | Start EXEC 12-TET music sequence at `R5` (modes `$02`, `$06`, `$0A`, returning via `PULR R7`) |
-| `$1BBB`, `$1BBE`, `$1BBF` | Start EXEC mode-`$0C` SFX bytecode script (priority `$80`, inline `[R5]`, or `R3`, returning via `PULR R7`) |
+| `$1BBB`, `$1BBE`, `$1BBF`, `$1BC2` | Start EXEC mode-`$0C` SFX bytecode script (priority `$80`, inline `[R5]`, `R3`, or `$1BC2` at `R4` with priority `R0`) |
 | `$1DDB`, `$1DDC`, `$1DDF` | Square `|R0|^2`, multiply `R0 * R1 -> R2`, and multiply-accumulate `R2 += R0 * R1` with `PULR R3` |
 | `$1DF8`, `$1DFB` | Signed 16-bit divide `R1 / R2 -> R0` (`$1DF8` with half-divisor rounding) |
 | `$1E23` | Integer square root `R2 = isqrt(R1)` |
-| `$1EB4`, `$1EBD`, `$1EC4`, `$1ED5`, `$1F1B`, `$1F1D` | Built-in EXEC SFX routines (low buzz, 3-chord decaying chime, short beep, 3-channel warble ring) |
+| `$1EAD`, `$1EB4`, `$1EBD`, `$1EBE`, `$1EC4`, `$1ED5`, `$1F1B`, `$1F1D` | Sound mode check (`$1EAD`, `JSR R4`), low buzz, 3-chord decaying chime (`$1EBE` via `PULR R7`), short beep, and 3-channel warble ring |
 | `$1F35` | Runtime `$5008`-format GRAM card-builder (`JSRD R4, $1F35`, returning via `JR R4`) |
 
 ## Sources, boundaries, and remaining gaps
@@ -298,8 +312,9 @@ at entry and return without reading, disassembling, or copying any ROM bytes.
 - **Remaining gaps:**
   - Multi-digit interrupt-driven keypad entry (`$18FF` -> `$194C` / `$1951`) remains synchronous
     rather than an interactive state machine.
-  - Linked child MOB offset tracking (such as two-color overlaid sprites driven by a parent object)
-    and specialized collision/boundary helpers (`$12AE` / `$170F`) are still partial.
+  - A small tail of 12 rare EXEC sub-entries seen in automated 210-ROM sweeps (`$1048`, `$107C`,
+    `$11C0`, `$13DC`, `$1414`, `$143F`, `$1922`, `$194C`, `$1951`, `$1BD4`, `$1CA3`, `$1E06`) and
+    linked child MOB offset tracking are still partial.
   - Advanced SFX bytecode loop/sweep registers (`$0155` to `$015C`) used by a small number of late
     titles can be refined further.
   - Upper GROM cards `96` to `255` are original geometric drawings; titles relying on bespoke
