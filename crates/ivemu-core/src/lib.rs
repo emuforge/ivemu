@@ -14,6 +14,7 @@
 pub mod bus;
 pub mod cartridge;
 pub mod exec;
+pub mod exec_sound;
 pub mod grom;
 pub mod input;
 pub mod ivoice;

@@ -1,0 +1,383 @@
+//! Built-in open-source Intellivision EXEC sound-effect and music sequencer.
+//!
+//! Written from scratch from observed PSG (`$01F0`–`$01FD`) register writes and cartridge sound
+//! script formats across retail games (`guides/firmware.md`; zero Mattel EXEC bytes).
+//!
+//! State lives directly in Intellivision Scratchpad and System RAM so cartridges and EXEC routines
+//! observe the same memory layout:
+//! - `$0146`: active sound priority (`0` = idle)
+//! - `$0148`: per-frame divider / music note countdown
+//! - `$0149`: sound engine mode (`0x00` = idle, `0x02`/`0x06`/`0x08`/`0x0A` = music, `0x0C` = SFX)
+//! - `$014A`: SFX bytecode wait countdown
+//! - `$014B..=$0154`: per-frame tone/vibrato/volume modulation deltas
+//! - `$0159`: caller parameter byte (`R0` on entry)
+//! - `$035F`: active 16-bit sound/music script pointer
+#![forbid(unsafe_code)]
+
+use crate::bus::Bus;
+
+/// Synthetic idle/end script address stored in `$035F` when playback finishes.
+pub const SOUND_IDLE_PTR: u16 = 0x1A93;
+/// Synthetic silence script pointer used by `$1607` / `$160A`.
+pub const SOUND_SILENCE_PTR: u16 = 0x160E;
+/// Synthetic built-in low-buzz pointer used by `$1EB4`.
+pub const SOUND_BUZZ_PTR: u16 = 0x1EB9;
+/// Synthetic built-in 3-chord chime pointer used by `$1EBD` / `$1EC4`.
+pub const SOUND_CHIME_PTR: u16 = 0x1EC8;
+/// Synthetic built-in short beep pointer used by `$1ED5`.
+pub const SOUND_BEEP_PTR: u16 = 0x1ED9;
+
+impl Bus {
+    /// Silences all PSG sound channels and resets mixer to 3-tone enabled (`$38`).
+    pub(crate) fn exec_silence_psg(&mut self) {
+        for r in 0..14u8 {
+            self.psg.write(r, if r == 8 { 0x38 } else { 0x00 });
+        }
+    }
+
+    /// Starts an EXEC sound effect script (`$1BBB` / `$1BBE` / `$1BBF` / built-in effects) if
+    /// `priority >= scratch[$0146]`, initializing `$0146`, `$0148..=$0154`, `$0159`, and `$035F`.
+    pub(crate) fn exec_start_sfx(
+        &mut self,
+        script_ptr: u16,
+        priority: u8,
+        param_r0: u8,
+        force: bool,
+    ) {
+        if !force && priority < self.scratch_ram[0x46] {
+            return;
+        }
+        self.scratch_ram[0x46] = priority;
+        self.scratch_ram[0x48] = 0x02;
+        self.scratch_ram[0x49] = 0x0C;
+        self.scratch_ram[0x4A] = 0x01;
+        for b in &mut self.scratch_ram[0x4B..=0x54] {
+            *b = 0;
+        }
+        self.scratch_ram[0x59] = param_r0;
+        self.system_ram[0x015F] = script_ptr;
+    }
+
+    /// Starts an EXEC music sequence (`$1B27` mode `$02`, `$1B5D` mode `$06`, `$1B95` mode `$0A`).
+    pub(crate) fn exec_start_music(&mut self, script_ptr: u16, mode: u8) {
+        self.exec_silence_psg();
+        self.scratch_ram[0x48] = 0x02;
+        self.scratch_ram[0x49] = mode;
+        self.scratch_ram[0x4A] = 0x00;
+        for b in &mut self.scratch_ram[0x4B..=0x54] {
+            *b = 0;
+        }
+        self.system_ram[0x015F] = script_ptr;
+    }
+
+    /// Advances the EXEC sound/music sequencer by one frame (`$1ABD` and VBlank ISR).
+    pub(crate) fn tick_exec_sound(&mut self) {
+        let mode = self.scratch_ram[0x49];
+        if mode == 0 {
+            self.scratch_ram[0x48] = self.scratch_ram[0x48].wrapping_sub(1);
+            return;
+        }
+
+        // Apply per-frame tone vibrato / sweep deltas ($014B..$0154) when active.
+        self.apply_sound_modulation();
+
+        match mode {
+            0x0C => self.tick_sfx_bytecode(),
+            0x02 | 0x06 | 0x08 | 0x0A => self.tick_music_player(mode),
+            _ => {
+                self.scratch_ram[0x48] = self.scratch_ram[0x48].wrapping_sub(1);
+            }
+        }
+    }
+
+    /// Applies per-frame tone sweep (`$014B`) and vibrato (`$014E`, `$0150`) / volume (`$0152`)
+    /// deltas observed in AD&D and Mission X sound effects.
+    fn apply_sound_modulation(&mut self) {
+        // Channel A tone sweep ($014B).
+        let da = self.scratch_ram[0x4B] as i8;
+        if da != 0 {
+            let cur = u16::from(self.psg.read(0)) | (u16::from(self.psg.read(4) & 0x0F) << 8);
+            let next = cur.wrapping_add(i16::from(da) as u16) & 0x0FFF;
+            self.psg.write(0, (next & 0xFF) as u8);
+            self.psg.write(4, ((next >> 8) & 0x0F) as u8);
+        }
+        // Channel B vibrato ($014E, flips sign each frame as seen in Mission X).
+        let db = self.scratch_ram[0x4E] as i8;
+        if db != 0 {
+            let cur = u16::from(self.psg.read(1)) | (u16::from(self.psg.read(5) & 0x0F) << 8);
+            let next = cur.wrapping_add(i16::from(db) as u16) & 0x0FFF;
+            self.psg.write(1, (next & 0xFF) as u8);
+            self.psg.write(5, ((next >> 8) & 0x0F) as u8);
+            self.scratch_ram[0x4E] = db.wrapping_neg() as u8;
+        }
+        // Channel C vibrato ($0150, flips sign each frame as seen in Mission X).
+        let dc = self.scratch_ram[0x50] as i8;
+        if dc != 0 {
+            let cur = u16::from(self.psg.read(2)) | (u16::from(self.psg.read(6) & 0x0F) << 8);
+            let next = cur.wrapping_add(i16::from(dc) as u16) & 0x0FFF;
+            self.psg.write(2, (next & 0xFF) as u8);
+            self.psg.write(6, ((next >> 8) & 0x0F) as u8);
+            self.scratch_ram[0x50] = dc.wrapping_neg() as u8;
+        }
+    }
+
+    /// Steps EXEC's mode `$0C` sound-effect bytecode interpreter (`$035F`).
+    fn tick_sfx_bytecode(&mut self) {
+        // Initial 2-frame startup delay stored in $0148.
+        if self.scratch_ram[0x48] > 1 {
+            self.scratch_ram[0x48] -= 1;
+            return;
+        }
+        let rem = self.scratch_ram[0x4A];
+        if rem > 1 {
+            self.scratch_ram[0x4A] = rem - 1;
+            return;
+        }
+        self.scratch_ram[0x4A] = 0;
+
+        let mut ptr = self.system_ram[0x015F];
+        match ptr {
+            SOUND_SILENCE_PTR | SOUND_IDLE_PTR | 0 => {
+                self.exec_silence_psg();
+                self.scratch_ram[0x46] = 0;
+                self.scratch_ram[0x49] = 0;
+                self.scratch_ram[0x4A] = 0;
+                self.system_ram[0x015F] = SOUND_IDLE_PTR;
+                return;
+            }
+            SOUND_CHIME_PTR => {
+                // Built-in 3-chord decaying chime ($1EBD / $1EC4), synthesized from observed
+                // Carnival/Auto Racing PSG output (R0=$18, R1=$30, R2=$60, R3=$33, R10=$08).
+                self.psg.write(0, 0x18);
+                self.psg.write(1, 0x30);
+                self.psg.write(2, 0x60);
+                self.psg.write(3, 0x33);
+                self.psg.write(4, 0x00);
+                self.psg.write(5, 0x00);
+                self.psg.write(6, 0x00);
+                self.psg.write(7, 0x00);
+                self.psg.write(8, 0x38);
+                self.psg.write(9, 0x01);
+                self.psg.write(10, 0x08);
+                self.psg.write(11, 0x30);
+                self.psg.write(12, 0x30);
+                self.psg.write(13, 0x30);
+                self.scratch_ram[0x4A] = 28;
+                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                return;
+            }
+            SOUND_BEEP_PTR => {
+                // Built-in short high click/beep ($1ED5).
+                self.psg.write(0, 0x40);
+                self.psg.write(4, 0x01);
+                self.psg.write(8, 0x3E);
+                self.psg.write(11, 0x0E);
+                self.psg.write(12, 0x00);
+                self.psg.write(13, 0x00);
+                self.scratch_ram[0x4A] = 6;
+                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                return;
+            }
+            SOUND_BUZZ_PTR => {
+                // Built-in low buzz/alert ($1EB4).
+                self.psg.write(0, 0xA0);
+                self.psg.write(4, 0x02);
+                self.psg.write(8, 0x3E);
+                self.psg.write(11, 0x0C);
+                self.psg.write(12, 0x00);
+                self.psg.write(13, 0x00);
+                self.scratch_ram[0x4A] = 8;
+                self.system_ram[0x015F] = SOUND_SILENCE_PTR;
+                return;
+            }
+            _ => {}
+        }
+
+        if ptr < 0x4800 || !self.cartridge.is_mapped(ptr) {
+            self.scratch_ram[0x46] = 0;
+            self.scratch_ram[0x49] = 0;
+            return;
+        }
+
+        // Interpret bytecode commands until a Wait or End command is reached.
+        for _ in 0..32 {
+            let Some(raw) = self.cartridge.read(ptr) else {
+                self.scratch_ram[0x46] = 0;
+                self.scratch_ram[0x49] = 0;
+                break;
+            };
+            let w = raw & 0x03FF;
+            ptr = ptr.wrapping_add(1);
+            let op = w & 0x000F;
+
+            match op {
+                // Set Tone A (0x0), Tone B (0x8), or Tone C (0x4): 2-word command.
+                // Bits 5..4 = period bits 11..10; next word = period bits 9..0;
+                // bits 9..6 = channel volume (if non-zero).
+                0x0 | 0x4 | 0x8 => {
+                    let ch: u8 = match op {
+                        0x0 => 0,
+                        0x8 => 1,
+                        _ => 2,
+                    };
+                    let low10 = self.cartridge.read(ptr).unwrap_or(0) & 0x03FF;
+                    ptr = ptr.wrapping_add(1);
+                    let period = (((w >> 4) & 0x03) << 10) | low10;
+                    self.psg.write(ch, (period & 0xFF) as u8);
+                    self.psg.write(4 + ch, ((period >> 8) & 0x0F) as u8);
+                    let vol = ((w >> 6) & 0x0F) as u8;
+                    if vol != 0 {
+                        self.psg.write(11 + ch, vol);
+                    }
+                }
+                // Set tone vibrato / sweep delta (0x1): 2-word command.
+                0x1 => {
+                    let delta = ((w >> 4) & 0x3F) as u8;
+                    let target = self.cartridge.read(ptr).unwrap_or(0) & 0x03;
+                    ptr = ptr.wrapping_add(1);
+                    match target {
+                        0 => self.scratch_ram[0x4B] = delta,
+                        2 => self.scratch_ram[0x4E] = delta,
+                        1 => self.scratch_ram[0x50] = delta,
+                        _ => {}
+                    }
+                }
+                // Set channel volume directly (0x5): 1-word command.
+                // Bits 5..4 select channel: 0=A, 1=C, 2=B; bits 9..6 = volume 0..15.
+                0x5 => {
+                    let ch: u8 = match (w >> 4) & 0x03 {
+                        0 => 0,
+                        1 => 2,
+                        _ => 1,
+                    };
+                    let vol = ((w >> 6) & 0x0F) as u8;
+                    self.psg.write(11 + ch, vol);
+                }
+                // Loop / jump target bidecle (0x7): 3-word command (skip target setup).
+                0x7 => {
+                    ptr = ptr.wrapping_add(2);
+                }
+                // Mixer register R8 (0x9): 1-word command; bits 9..4 = 6-bit mixer byte.
+                0x9 => {
+                    self.psg.write(8, ((w >> 4) & 0x3F) as u8);
+                }
+                // Short Wait (`w & 0x3F == 0x2B`) or Envelope Shape R10 (`w & 0x3F == 0x0B`).
+                0xB => {
+                    if (w & 0x003F) == 0x000B {
+                        let shape = ((w >> 6) & 0x0F) as u8;
+                        self.psg.write(10, shape);
+                        self.psg.write(11, 0x30);
+                    } else {
+                        let ticks = (((w >> 6) & 0x0F) + 1) as u8;
+                        self.scratch_ram[0x4A] = ticks;
+                        break;
+                    }
+                }
+                // Envelope period R3/R7 (0xC): 2-word command.
+                0xC => {
+                    let period = self.cartridge.read(ptr).unwrap_or(0);
+                    ptr = ptr.wrapping_add(1);
+                    self.psg.write(3, (period & 0xFF) as u8);
+                    self.psg.write(7, ((period >> 8) & 0xFF) as u8);
+                }
+                // Noise period R9 (0xD): 1-word command; bits 9..5 = 5-bit noise period.
+                0xD => {
+                    let noise = ((w >> 5) & 0x1F) as u8;
+                    self.psg.write(9, noise.max(1));
+                }
+                // Long wait (0x8F) or End sound (0xCF).
+                0xF => {
+                    if (w & 0x00FF) == 0x008F {
+                        let dur = (self.cartridge.read(ptr).unwrap_or(0) & 0x00FF) as u8;
+                        ptr = ptr.wrapping_add(1);
+                        self.scratch_ram[0x4A] = dur.saturating_add(1).max(1);
+                        break;
+                    } else if (w & 0x00FF) == 0x00CF {
+                        self.exec_silence_psg();
+                        self.scratch_ram[0x46] = 0;
+                        self.scratch_ram[0x49] = 0;
+                        self.scratch_ram[0x4A] = 0;
+                        ptr = SOUND_IDLE_PTR;
+                        break;
+                    } else {
+                        self.scratch_ram[0x4A] = 4;
+                        break;
+                    }
+                }
+                // Other modulation/parameter commands: consume safely.
+                _ => {}
+            }
+        }
+        self.system_ram[0x015F] = ptr;
+    }
+
+    /// Steps EXEC's music player (modes `$02`, `$06`, `$08`, `$0A`, started by `$1B27`/`$1B5D`/
+    /// `$1B95`). Uses standard 12-TET chromatic periods calibrated to observed PSG output
+    /// (note `6` -> `$025D`, `11` -> `$01C5`, `18` -> `$012E`).
+    fn tick_music_player(&mut self, mode: u8) {
+        if self.scratch_ram[0x48] > 1 {
+            self.scratch_ram[0x48] -= 1;
+            return;
+        }
+        // Staccato release gap between articulated notes.
+        if mode == 0x08 {
+            self.psg.write(11, 0);
+            self.psg.write(12, 0);
+            self.psg.write(13, 0);
+            self.scratch_ram[0x48] = 2;
+            self.scratch_ram[0x49] = 0x06;
+            return;
+        }
+
+        let ptr = self.system_ram[0x015F];
+        let Some(raw) = self.cartridge.read(ptr) else {
+            self.exec_silence_psg();
+            self.scratch_ram[0x49] = 0;
+            return;
+        };
+        let w = raw & 0x03FF;
+        if w == 0 {
+            self.exec_silence_psg();
+            self.scratch_ram[0x46] = 0;
+            self.scratch_ram[0x49] = 0;
+            return;
+        }
+        self.system_ram[0x015F] = ptr.wrapping_add(1);
+
+        let note = (w >> 4) & 0x3F;
+        let dur_code = w & 0x0F;
+        let base_p = note_to_psg_period(note);
+        self.psg.write(8, 0x38);
+        self.psg.write(0, (base_p & 0xFF) as u8);
+        self.psg.write(4, ((base_p >> 8) & 0x0F) as u8);
+        self.psg.write(11, 0x0F);
+
+        if mode == 0x06 || mode == 0x0A {
+            let p_b = (base_p >> 1).max(1);
+            let p_c = (base_p >> 2).max(1);
+            self.psg.write(1, (p_b & 0xFF) as u8);
+            self.psg.write(5, ((p_b >> 8) & 0x0F) as u8);
+            self.psg.write(2, (p_c & 0xFF) as u8);
+            self.psg.write(6, ((p_c >> 8) & 0x0F) as u8);
+            self.psg.write(12, 0x0F);
+            self.psg.write(13, 0x0F);
+        }
+
+        let (ticks, next_mode) = match dur_code {
+            0x0A => (10u8, if mode == 0x06 { 0x08 } else { mode }),
+            0x07 => (32u8, mode),
+            0x02 => (16u8, mode),
+            d => (((d * 2).clamp(4, 48)) as u8, mode),
+        };
+        self.scratch_ram[0x48] = ticks;
+        self.scratch_ram[0x49] = next_mode;
+    }
+}
+
+/// Converts a 6-bit EXEC music note index into a 12-bit AY-3-8914 tone period using 12-TET
+/// equal temperament calibrated to observed EXEC output (`note 6 -> $025D`, `11 -> $01C5`,
+/// `18 -> $012E`).
+#[must_use]
+pub fn note_to_psg_period(note: u16) -> u16 {
+    (605.0 * 2.0f64.powf((6.0 - f64::from(note)) / 12.0)).round().clamp(8.0, 4095.0) as u16
+}

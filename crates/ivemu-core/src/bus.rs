@@ -19,6 +19,7 @@ use iv_cp1610::{Bus as CpuBus, Cp1610};
 
 use crate::cartridge::Cartridge;
 use crate::exec::{self, ExecPhase, ExecState};
+use crate::exec_sound;
 use crate::grom::build_grom;
 use crate::input::Input;
 use crate::ivoice::Intellivoice;
@@ -162,6 +163,7 @@ impl Bus {
                 | 0x1004..=0x101D
                 | 0x1026
                 | 0x1041
+                | 0x106C
                 | 0x108F
                 | 0x1126
                 | 0x1127
@@ -169,6 +171,7 @@ impl Bus {
                 | 0x1150
                 | 0x11FA
                 | 0x141C
+                | 0x1477
                 | 0x14F1
                 | 0x1607
                 | 0x160A
@@ -238,10 +241,12 @@ impl Bus {
                 | 0x1A5E
                 | 0x1A61
                 | 0x1A62
+                | 0x1A76
                 | 0x1A83
                 | 0x1AAD
                 | 0x1ABD
                 | 0x1B27
+                | 0x1B5D
                 | 0x1B95
                 | 0x1BBB
                 | 0x1BBE
@@ -254,6 +259,7 @@ impl Bus {
                 | 0x1E23
                 | 0x1EB4
                 | 0x1EBD
+                | 0x1EC4
                 | 0x1ED5
                 | 0x1F35
                 | 0x1FE0..=0x1FFF
@@ -433,6 +439,15 @@ impl Bus {
             }
 
             // ---- Publicly documented EXEC utility subroutines (Intellivision Wiki) ----
+            // $106C: Skip title screen and launch `$5004` (`MAIN`) directly, resetting objects and
+            // process table. Boundary-verified against Blockade Runner and Go for the Gold.
+            0x106C => {
+                for m in 0..8u16 {
+                    self.write(0x031E + m * 8, 0);
+                }
+                self.enter_game_main_direct(cpu);
+                Some(200)
+            }
             // $108F: EXEC main idle / process-dispatch loop (games jump here with `J $108F` after
             // initialization; enable interrupts and enter our EXEC main loop).
             0x108F => {
@@ -465,6 +480,17 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(48)
             }
+            // $1477: Scaled fixed-point velocity step (`delta = (R0 as i16) >> 5; R1 += delta;
+            // R0 = delta`). Boundary-verified against Boxing and NHL Hockey.
+            0x1477 => {
+                let delta = ((cpu.r[0] as i16) >> 5) as u16;
+                cpu.r[0] = delta;
+                cpu.r[1] = cpu.r[1].wrapping_add(delta);
+                cpu.flag_s = (cpu.r[1] & 0x8000) != 0;
+                cpu.flag_z = cpu.r[1] == 0;
+                exec::return_r5(cpu);
+                Some(42)
+            }
             // $14F1: EXEC hand-controller scanner & debounce tick called from custom game loops
             // (decrements `$011D` counter and polls `$035D` controller callbacks). Boundary-verified
             // against Astrosmash, Armor Battle, and Mission X.
@@ -474,10 +500,20 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(96)
             }
-            // $1607 / $160A: EXEC utility/display helpers (invoked via JSR R5).
+            // $1607 / $160A: Silence EXEC sound engine via synthetic silence script (`$160E`),
+            // setting `$0146=$80`, `$0148=$02`, `$0149=$0C`, `$014A=$01`, `$0159=R0`, and `$035F`.
+            // Boundary-verified against Boxing, Crazy Clones, Takeover, Masters, and Mr. BASIC.
             0x1607 | 0x160A => {
-                exec::return_r5(cpu);
-                Some(32)
+                let ret_pc = cpu.r[5];
+                let param = (cpu.r[0] & 0x00FF) as u8;
+                self.exec_start_sfx(exec_sound::SOUND_SILENCE_PTR, 0x80, param, true);
+                cpu.r[0] = 0;
+                cpu.r[3] = 0x0080;
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(80)
             }
             // $1628 / $1629: Polar-to-Cartesian velocity conversion. Given scalar speed in `R0`
             // (or inline `[R5++]` at `$1628`) and 16-way compass direction `0..15` in `R1`
@@ -1316,29 +1352,102 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(80)
             }
+            // $1A76: Set sound priority `$0146 = R3 & $FF`, returning via `JR R4`.
+            // Boundary-verified against Donkey Kong Junior and Popeye.
+            0x1A76 => {
+                self.scratch_ram[0x46] = (cpu.r[3] & 0x00FF) as u8;
+                cpu.set_pc(cpu.r[4]);
+                cpu.interruptible = true;
+                Some(44)
+            }
             // $1A83: Silence PSG sound channels (clear volumes R11..R13, disable tones/noise).
             0x1A83 => {
-                self.psg.write(8, 0x3F);
-                self.psg.write(11, 0);
-                self.psg.write(12, 0);
-                self.psg.write(13, 0);
+                self.exec_silence_psg();
+                self.scratch_ram[0x46] = 0;
+                self.scratch_ram[0x49] = 0;
+                self.scratch_ram[0x4A] = 0;
                 exec::return_r5(cpu);
                 Some(36)
             }
-            // $1AAD / $1ABD: EXEC sound queue / per-frame sound update (invoked via JSR R5).
-            0x1AAD | 0x1ABD => {
+            // $1AAD: EXEC per-frame sound pre-tick (returns `$FFFF` in `R0` when sound idle).
+            0x1AAD => {
+                if self.scratch_ram[0x49] == 0 {
+                    cpu.r[0] = 0xFFFF;
+                }
                 exec::return_r5(cpu);
-                Some(40)
+                Some(34)
             }
-            // $1B27 / $1B95 / $1BBB / $1BBE / $1BBF: EXEC sound-effect / music routines where R5
-            // points to inline sound/music data and the return PC sits on the R6 stack (`PULR R7`).
-            // Proven by Math Fun, Horse Racing, Mr. BASIC, Frogger, Q*bert, Lock 'N' Chase,
-            // Loco-Motion, Dracula, Bomb Squad, Body Slam!, Spiker!, Turbo.
-            0x1B27 | 0x1B95 | 0x1BBB | 0x1BBE | 0x1BBF => {
+            // $1ABD: EXEC per-frame sound/music sequencer update (`JR R5`). Boundary-verified
+            // against AD&D, Mission X, Astrosmash, Popeye, Lock 'N' Chase, and Star Wars.
+            0x1ABD => {
+                self.tick_exec_sound();
+                cpu.r[0] = u16::from(self.scratch_ram[0x48]);
+                cpu.r[1] = 0x0148;
+                exec::return_r5(cpu);
+                Some(120)
+            }
+            // $1B27 / $1B5D / $1B95: Start EXEC music sequence at `R5` (modes `$02`, `$06`, `$0A`),
+            // silencing PSG and returning via `PULR R7`. Boundary-verified against Star Wars,
+            // Carnival, Donkey Kong, and Donkey Kong Junior.
+            0x1B27 | 0x1B5D | 0x1B95 => {
+                let mode = match pc {
+                    0x1B27 => 0x02,
+                    0x1B5D => 0x06,
+                    _ => 0x0A,
+                };
+                self.exec_start_music(cpu.r[5], mode);
+                cpu.r[0] = 0;
+                cpu.r[4] = 0x01FE;
+                cpu.r[5] = 0;
                 cpu.r[6] = cpu.r[6].wrapping_sub(1);
                 cpu.r[7] = self.read(cpu.r[6]);
                 cpu.interruptible = true;
-                Some(48)
+                Some(120)
+            }
+            // $1BBB: Start EXEC sound-effect script at `R5` with priority `$80`, returning via
+            // `PULR R7`. Boundary-verified against AD&D and Astrosmash.
+            0x1BBB => {
+                let param = (cpu.r[0] & 0x00FF) as u8;
+                self.exec_start_sfx(cpu.r[5], 0x80, param, false);
+                cpu.r[0] = 0;
+                cpu.r[3] = 0x0080;
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(120)
+            }
+            // $1BBE: Start EXEC sound-effect script where `[R5]` is priority and `R5+1` is the
+            // script pointer, returning via `PULR R7`. Boundary-verified against AD&D, Treasure of
+            // Tarmin, Air Strike, Mission X, Popeye, and Lock 'N' Chase.
+            0x1BBE => {
+                let prio = (self.read(cpu.r[5]) & 0x00FF) as u8;
+                let script = cpu.r[5].wrapping_add(1);
+                let param = (cpu.r[0] & 0x00FF) as u8;
+                self.exec_start_sfx(script, prio, param, false);
+                cpu.r[0] = 0;
+                cpu.r[3] = u16::from(prio);
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(120)
+            }
+            // $1BBF: Start EXEC sound-effect script at `R5` with priority in `R3`, returning via
+            // `PULR R7`. Boundary-verified against Body Slam!, Deep Pockets, and Spiker.
+            0x1BBF => {
+                let prio = (cpu.r[3] & 0x00FF) as u8;
+                let param = (cpu.r[0] & 0x00FF) as u8;
+                self.exec_start_sfx(cpu.r[5], prio, param, false);
+                cpu.r[0] = 0;
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(120)
             }
             // $1F35: Runtime EXEC GRAM card-builder (`JSRD R4, $1F35`) with `$5008`-format table
             // pointer in `R5`, reading bitmaps from `$5006` (`bg_pic_base`), returning via `JR R4`.
@@ -1430,10 +1539,25 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(160)
             }
-            // $1EB4 / $1EBD / $1ED5: EXEC sound effect stubs (`JR R5`).
-            0x1EB4 | 0x1EBD | 0x1ED5 => {
-                exec::return_r5(cpu);
-                Some(32)
+            // $1EB4 / $1EBD / $1EC4 / $1ED5: Built-in EXEC sound effects (buzz, 3-chord chime,
+            // short beep) starting our synthesized PSG presets via `exec_start_sfx`.
+            // Boundary-verified against Auto Racing, Carnival, Championship Tennis, and AD&D.
+            0x1EB4 | 0x1EBD | 0x1EC4 | 0x1ED5 => {
+                let ret_pc = cpu.r[5];
+                let (ptr, prio, param) = match pc {
+                    0x1EB4 => (exec_sound::SOUND_BUZZ_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
+                    0x1EBD => (exec_sound::SOUND_CHIME_PTR, 0x80u8, 0x05u8),
+                    0x1EC4 => (exec_sound::SOUND_CHIME_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
+                    _ => (exec_sound::SOUND_BEEP_PTR, 0x80u8, (cpu.r[0] & 0xFF) as u8),
+                };
+                self.exec_start_sfx(ptr, prio, param, true);
+                cpu.r[0] = 0;
+                cpu.r[3] = u16::from(prio);
+                cpu.r[4] = 0x0155;
+                cpu.r[5] = 0;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(80)
             }
             // Any other call into EXEC ROM: record for diagnostics and return safely via R5.
             other => {
@@ -1724,6 +1848,7 @@ impl Bus {
                 let rng = self.exec_state.next_rng();
                 self.system_ram[0x015E] = rng;
                 self.sync_exec_mobs();
+                self.tick_exec_sound();
                 if self.exec_state.sub_tick == 0 {
                     self.tick_exec_procs();
                 }
