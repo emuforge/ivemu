@@ -692,11 +692,21 @@ fn pixel_diff_pct(a: &[u8], b: &[u8]) -> f64 {
 }
 
 fn audio_rms(samples: &[i16]) -> f64 {
-    if samples.is_empty() {
+    let n = samples.len() / 2;
+    if n == 0 {
         return 0.0;
     }
-    let sum_sq: f64 = samples.iter().step_by(2).map(|&s| f64::from(s) * f64::from(s)).sum();
-    (sum_sq / (samples.len() / 2).max(1) as f64).sqrt() / 32768.0
+    let mean: f64 = samples.iter().step_by(2).map(|&s| f64::from(s)).sum::<f64>() / n as f64;
+    let var: f64 = samples
+        .iter()
+        .step_by(2)
+        .map(|&s| {
+            let d = f64::from(s) - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
+    var.sqrt() / 32768.0
 }
 
 fn has_visible_mobs(console: &Console) -> bool {

@@ -168,8 +168,13 @@ impl Bus {
                 | 0x14F1
                 | 0x1607
                 | 0x160A
+                | 0x1628
                 | 0x1629
+                | 0x1637
+                | 0x163D
                 | 0x1668
+                | 0x1669
+                | 0x166A
                 | 0x1670
                 | 0x167D
                 | 0x169E
@@ -189,11 +194,14 @@ impl Bus {
                 | 0x1745
                 | 0x174F
                 | 0x1757
+                | 0x1758
                 | 0x1760
                 | 0x1766
                 | 0x176C
                 | 0x1772
                 | 0x1777
+                | 0x1784
+                | 0x178C
                 | 0x17A3
                 | 0x17B3
                 | 0x17C0
@@ -203,6 +211,8 @@ impl Bus {
                 | 0x1838
                 | 0x1844
                 | 0x1867
+                | 0x186C
+                | 0x1871
                 | 0x187B
                 | 0x189E
                 | 0x189F
@@ -227,9 +237,12 @@ impl Bus {
                 | 0x1BBB
                 | 0x1BBE
                 | 0x1BBF
+                | 0x1DDB
                 | 0x1DDC
+                | 0x1DDF
                 | 0x1DF8
                 | 0x1DFB
+                | 0x1E23
                 | 0x1EB4
                 | 0x1EBD
                 | 0x1ED5
@@ -397,26 +410,55 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(32)
             }
-            // $1629: Polar-to-Cartesian velocity conversion. Given scalar speed in `R0` and 16-way
-            // compass direction `0..15` in `R1` (CCW from East: `0=E`, `4=N`, `8=W`, `12=S`),
-            // returns packed signed `(vx << 8) | (vy & 0xFF)` in `R0`. Proven by BattleTanks,
-            // TRON Deadly Discs, Deadly Dogs, and NHL Hockey.
-            0x1629 => {
-                // Fixed-point cos/sin * 256 for 16 compass directions CCW from East (screen +y = S).
+            // $1628 / $1629: Polar-to-Cartesian velocity conversion. Given scalar speed in `R0`
+            // (or inline `[R5++]` at `$1628`) and 16-way compass direction `0..15` in `R1`
+            // (CCW from East: `0=E`, `4=N`, `8=W`, `12=S`), computes `vx = round(2 * speed * cos)`
+            // and `vy = round(2 * speed * sin)` (clamped to i8), returning packed `(vx << 8) | vy`
+            // in `R0` and `vy & 0xFF` in `R1`. Boundary-verified against BattleTanks, Biplanes,
+            // Brickout!, and Sharp Shot.
+            0x1628 | 0x1629 => {
+                if pc == 0x1628 {
+                    cpu.r[0] = self.read(cpu.r[5]);
+                    cpu.r[5] = cpu.r[5].wrapping_add(1);
+                }
                 const COS16: [i32; 16] =
-                    [256, 237, 181, 98, 0, -98, -181, -237, -256, -237, -181, -98, 0, 98, 181, 237];
+                    [256, 237, 180, 98, 0, -98, -180, -237, -256, -237, -180, -98, 0, 98, 180, 237];
                 const SIN16: [i32; 16] =
-                    [0, -98, -181, -237, -256, -237, -181, -98, 0, 98, 181, 237, 256, 237, 181, 98];
-                let speed = i32::from(cpu.r[0] as i16);
+                    [0, -98, -180, -237, -256, -237, -180, -98, 0, 98, 180, 237, 256, 237, 180, 98];
+                let speed = i32::from(cpu.r[0] as i16) * 2;
                 let dir = usize::from(cpu.r[1] & 0x0F);
-                let vx = ((speed * COS16[dir] + 128) >> 8).clamp(-128, 127) as i8 as u8;
-                let vy = ((speed * SIN16[dir] + 128) >> 8).clamp(-128, 127) as i8 as u8;
+                let scale = |c: i32| -> u8 {
+                    let p = speed * c;
+                    let r = if p >= 0 { (p + 128) >> 8 } else { -((-p + 128) >> 8) };
+                    r.clamp(-128, 127) as i8 as u8
+                };
+                let vx = scale(COS16[dir]);
+                let vy = scale(SIN16[dir]);
                 let packed = (u16::from(vx) << 8) | u16::from(vy);
                 cpu.r[0] = packed;
+                cpu.r[1] = u16::from(vy);
                 cpu.flag_s = (packed & 0x8000) != 0;
                 cpu.flag_z = packed == 0;
                 exec::return_r5(cpu);
                 Some(64)
+            }
+            // $1637 / $163D: Scalar X (`2 * R0 * cos(dir16(R1))`) and Y (`2 * R0 * sin(dir16(R1))`)
+            // components returning signed 16-bit result in `R2`. Boundary-verified against Star
+            // Strike and Air Strike.
+            0x1637 | 0x163D => {
+                const COS16: [i32; 16] =
+                    [256, 237, 181, 98, 0, -98, -181, -237, -256, -237, -181, -98, 0, 98, 181, 237];
+                const SIN16: [i32; 16] =
+                    [0, -98, -181, -237, -256, -237, -181, -98, 0, 98, 181, 237, 256, 237, 181, 98];
+                let speed = i32::from(cpu.r[0] as i16) * 2;
+                let dir = usize::from(cpu.r[1] & 0x0F);
+                let coeff = if pc == 0x1637 { COS16[dir] } else { SIN16[dir] };
+                let val = ((speed * coeff + 128) >> 8) as i16 as u16;
+                cpu.r[2] = val;
+                cpu.flag_s = (val & 0x8000) != 0;
+                cpu.flag_z = val == 0;
+                exec::return_r5(cpu);
+                Some(48)
             }
             // $1668: Sign-extend low byte of R0 to 16 bits.
             0x1668 => {
@@ -426,6 +468,22 @@ impl Bus {
                 cpu.flag_z = res == 0;
                 exec::return_r5(cpu);
                 Some(20)
+            }
+            // $1669 / $166A: Sign-extend high byte of R0 to 16 bits (`$1669` via `JR R5`, `$166A`
+            // tail-call via `PULR R7`). Boundary-verified against US Ski Team Skiing and AD&D.
+            0x1669 | 0x166A => {
+                let res = ((cpu.r[0] >> 8) as u8 as i8 as i16) as u16;
+                cpu.r[0] = res;
+                cpu.flag_s = (res & 0x8000) != 0;
+                cpu.flag_z = res == 0;
+                if pc == 0x166A {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
+                Some(24)
             }
             // $1670: Clamp signed 16-bit R0 to `[inline_lo, inline_hi]` immediately following
             // `JSR R5, $1670`, advancing R5 by 2 words. Proven by Demon Attack (`8..159`),
@@ -441,11 +499,14 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(44)
             }
-            // $167D: Generate pseudo-random R0-bit integer (0 .. (1 << R0) - 1), result in R0.
-            // Proven by Air Strike (R0=2), Atlantis/Commando/Deep Pockets (R0=1), B-17 Bomber (R0=8).
+            // $167D: Generate pseudo-random R0-bit integer (0 .. (1 << R0) - 1), updating `$035E`.
             0x167D => {
                 let bits = cpu.r[0] & 0x0F;
+                if self.system_ram[0x015E] != 0 {
+                    self.exec_state.rng_state = self.system_ram[0x015E];
+                }
                 let raw = self.exec_state.next_rng();
+                self.system_ram[0x015E] = raw;
                 let res = if bits == 0 { raw } else { raw & ((1u16 << bits) - 1) };
                 cpu.r[0] = res;
                 cpu.flag_s = (res & 0x8000) != 0;
@@ -453,10 +514,14 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(32)
             }
-            // $169E: Generate pseudo-random number in 0..R0 (or 16-bit if R0 == 0), result in R0.
+            // $169E: Generate pseudo-random number in 0..R0 (or 16-bit if R0 == 0), updating `$035E`.
             0x169E => {
                 let bound = cpu.r[0];
+                if self.system_ram[0x015E] != 0 {
+                    self.exec_state.rng_state = self.system_ram[0x015E];
+                }
                 let raw = self.exec_state.next_rng();
+                self.system_ram[0x015E] = raw;
                 let res = if bound == 0 {
                     raw
                 } else {
@@ -496,25 +561,25 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(32)
             }
-            // $16DB: Clear bit `(R0 & 7)` in memory byte whose address is inline at `[R5++]`,
-            // advancing `R5` by 1 (companion to `$16E6` SET_BIT). Proven by NFL Football (`$0183`)
-            // and NHL Hockey (`$019D`).
+            // $16DB: Clear bit `(R0 & 15)` in memory word whose address is inline at `[R5++]`,
+            // advancing `R5` by 1. Boundary-verified against Lock 'N' Chase (`R0 = 12` clearing bit
+            // 12 of `$031D`) and NFL Football.
             0x16DB => {
                 let addr = self.read(cpu.r[5]);
                 cpu.r[5] = cpu.r[5].wrapping_add(1);
-                let mask = 1u16 << (cpu.r[0] & 0x07);
+                let mask = 1u16 << (cpu.r[0] & 0x0F);
                 let val = self.read(addr) & !mask;
                 self.write(addr, val);
                 exec::return_r5(cpu);
                 Some(44)
             }
-            // $16E6: Set bit `(R0 & 7)` in memory byte whose address is inline at `[R5++]`.
-            // Proven by Frogger (`CMPI #7; BGT; JSR R5, $16E6; $017E` / `SUBI #8; ... $017F`) and
-            // B-17 Bomber (`MVII #0/#3, R0; JSR R5, $16E6; $01E3`).
+            // $16E6: Set bit `(R0 & 15)` in memory word whose address is inline at `[R5++]`.
+            // Boundary-verified against B-17 Bomber (`R0 = 13` setting bit 13 of BACKTAB) and
+            // Lock 'N' Chase (`R0 = 15` setting bit 15 of `$031D`).
             0x16E6 => {
                 let addr = self.read(cpu.r[5]);
                 cpu.r[5] = cpu.r[5].wrapping_add(1);
-                let mask = 1u16 << (cpu.r[0] & 0x07);
+                let mask = 1u16 << (cpu.r[0] & 0x0F);
                 let val = self.read(addr) | mask;
                 self.write(addr, val);
                 exec::return_r5(cpu);
@@ -562,8 +627,8 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(20 + u32::from(count) * 18)
             }
-            // $1738 / $1739: Zero R0 words starting at R4 (falls into $1741 FILLMEM with R1 = 0).
-            // Preserves R0 (count) so callers can loop without reloading R0; advances R4 by count.
+            // $1738 / $1739: Zero R0 words starting at R4, preserving R0 and R1 and advancing R4
+            // by count. Boundary-verified across 156 games (R1 must remain preserved).
             0x1738 | 0x1739 => {
                 let count = cpu.r[0];
                 let mut dst = cpu.r[4];
@@ -571,7 +636,6 @@ impl Bus {
                     self.write(dst, 0);
                     dst = dst.wrapping_add(1);
                 }
-                cpu.r[1] = 0;
                 cpu.r[4] = dst;
                 cpu.flag_s = false;
                 cpu.flag_z = true;
@@ -615,9 +679,10 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(24)
             }
-            // $1757: Unpack 16-bit word in R0 into signed high byte in R0 and signed low byte in
-            // R1 (inverse of `$174F`). Proven by ABPA Backgammon and PGA Golf.
-            0x1757 => {
+            // $1757 / $1758: Unpack 16-bit word in R0 into signed high byte in R0 and signed low
+            // byte in R1 (`$1757` via `JR R5`, `$1758` tail-call via `PULR R7`). Boundary-verified
+            // against ABPA Backgammon, PGA Golf, and Takeover.
+            0x1757 | 0x1758 => {
                 let raw = cpu.r[0];
                 let hi = ((raw >> 8) as u8 as i8 as i16) as u16;
                 let lo = ((raw & 0xFF) as u8 as i8 as i16) as u16;
@@ -625,7 +690,13 @@ impl Bus {
                 cpu.r[1] = lo;
                 cpu.flag_s = (lo & 0x8000) != 0;
                 cpu.flag_z = lo == 0;
-                exec::return_r5(cpu);
+                if pc == 0x1758 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(28)
             }
             // $1760: Read EXEC object descriptor pointer `[R1 + 1]` into `R0` and set S/Z flags
@@ -686,6 +757,31 @@ impl Bus {
                 cpu.flag_z = y == 0;
                 exec::return_r5(cpu);
                 Some(32)
+            }
+            // $1784 / $178C: Squared Euclidean distance between `(x1, y1)` and `(R2, R3)`.
+            // `$1784` reads `x1 = [R4] >> 8`, `y1 = [R4+1] >> 8`; `$178C` takes `x1 = R0`, `y1 = R1`.
+            // Returns `R0 = R2 - x1`, `R1 = R3 - y1`, `R2 = dx^2 + dy^2`, `R3 = x1`, `R4 = y1`.
+            // Boundary-verified against Armor Battle, Atlantis, Beauty & the Beast, and Demon Attack.
+            0x1784 | 0x178C => {
+                let (x1, y1) = if pc == 0x1784 {
+                    (self.read(cpu.r[4]) >> 8, self.read(cpu.r[4].wrapping_add(1)) >> 8)
+                } else {
+                    (cpu.r[0], cpu.r[1])
+                };
+                let dx = cpu.r[2].wrapping_sub(x1);
+                let dy = cpu.r[3].wrapping_sub(y1);
+                let dxi = i32::from(dx as i16);
+                let dyi = i32::from(dy as i16);
+                let dist_sq = (dxi * dxi + dyi * dyi) as u16;
+                cpu.r[0] = dx;
+                cpu.r[1] = dy;
+                cpu.r[2] = dist_sq;
+                cpu.r[3] = x1;
+                cpu.r[4] = y1;
+                cpu.flag_s = (dist_sq & 0x8000) != 0;
+                cpu.flag_z = dist_sq == 0;
+                exec::return_r5(cpu);
+                Some(80)
             }
             // $17A3: Compute approximate distance between `(R2, R3)` and `([R4]>>8, [R4+1]>>8)`,
             // returning result in `R2`. Proven by Space Battle (`$5C7E`).
@@ -757,48 +853,108 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(36)
             }
-            // $1867: Write NUL-terminated string at R1 to BACKTAB R4 with attribute word R3.
+            // $1867: Write NUL-terminated string at R1 to BACKTAB R4 with `R3 |= $8000` (preserving
+            // R1, clearing R0, leaving R5 pointing past the NUL terminator). Boundary-verified
+            // against Armor Battle, B-17 Bomber, Bump 'n' Jump, and King of the Mountain.
             0x1867 => {
-                self.exec_print_string_ptr(cpu);
-                exec::return_r5(cpu);
+                let ret_pc = cpu.r[5];
+                cpu.r[3] |= 0x8000;
+                let end_src = self.exec_print_string_ptr(cpu);
+                cpu.r[0] = 0;
+                cpu.r[5] = end_src;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
                 Some(80)
+            }
+            // $186C: Set `R3 |= $8000`, clear `R0` BACKTAB cells at `R4` with `R3`, then print
+            // NUL-terminated string from `R1` starting at original `R4` (preserving R1, clearing
+            // R0, leaving R5 pointing past NUL). Boundary-verified against Masters of the Universe,
+            // PBA Bowling, and Rocky & Bullwinkle.
+            0x186C => {
+                let ret_pc = cpu.r[5];
+                cpu.r[3] |= 0x8000;
+                let count = cpu.r[0];
+                let start = cpu.r[4];
+                let fill = cpu.r[3];
+                for i in 0..count {
+                    self.write(start.wrapping_add(i), fill);
+                }
+                cpu.r[4] = start;
+                let end_src = self.exec_print_string_ptr(cpu);
+                cpu.r[0] = 0;
+                cpu.r[5] = end_src;
+                cpu.set_pc(ret_pc);
+                cpu.interruptible = true;
+                Some(100)
+            }
+            // $1871: Clear `R0` BACKTAB cells at `R4` with `R3`, then print inline NUL-terminated
+            // string at `R5` starting at original `R4` with `R3`. Boundary-verified against NBA
+            // Basketball, NFL Football, and PBA Bowling.
+            0x1871 => {
+                let count = cpu.r[0];
+                let start = cpu.r[4];
+                let fill = cpu.r[3];
+                for i in 0..count {
+                    self.write(start.wrapping_add(i), fill);
+                }
+                cpu.r[4] = start;
+                self.exec_print_string_inline(cpu);
+                cpu.r[0] = 0;
+                exec::return_r5(cpu);
+                Some(100)
             }
             // $187B: Write inline NUL-terminated string immediately following JSR R5 to BACKTAB R4
-            // with attribute word R3, advancing R5 past the NUL terminator before returning.
+            // with `R3 &= !$8000` (preserving all color/FG-BG bits), advancing R5 past NUL.
             0x187B => {
+                cpu.r[3] &= !0x8000;
                 self.exec_print_string_inline(cpu);
+                cpu.r[0] = 0;
                 exec::return_r5(cpu);
                 Some(80)
             }
-            // $189E / $18AD: Print decimal number R0 as R1 zero-padded digits with attribute R3 at
-            // BACKTAB R4 (advancing R4 past the field). Proven by BurgerTime, MLB, Astrosmash,
-            // Boxing, and MTE 201.
-            0x189E | 0x18AD => {
-                self.exec_print_number(cpu, true);
+            // $189E / $189F: Print unsigned decimal `R0` left-justified in `R1` digits at BACKTAB
+            // `R4` with `R3 | $8000` on digits and `R3 & !$8000` in trailing spaces, preserving `R4`
+            // and clearing `R0` (`$189E` via `JR R5`, `$189F` tail-call via `PULR R7`).
+            // Boundary-verified against ABPA Backgammon, Biplanes, BurgerTime, and B-17 Bomber.
+            0x189E | 0x189F => {
+                self.exec_print_number_left(cpu, false);
+                cpu.r[0] = 0;
+                if pc == 0x189F {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
+                Some(120)
+            }
+            // $18AD: Print unsigned decimal `R0` right-justified zero-padded in `R1` digits at
+            // BACKTAB `R4` with attribute `R3`, preserving `R4` and clearing `R0`. Boundary-verified
+            // against Air Strike, Bump 'n' Jump, and Buzz Bombers.
+            0x18AD => {
+                self.exec_print_number_right(cpu, true);
+                cpu.r[0] = 0;
                 exec::return_r5(cpu);
                 Some(120)
             }
-            // $189F: Tail-call entry (`J $189F`) for zero-padded decimal print, returning via stack.
-            0x189F => {
-                self.exec_print_number(cpu, true);
-                cpu.r[6] = cpu.r[6].wrapping_sub(1);
-                cpu.r[7] = self.read(cpu.r[6]);
-                cpu.interruptible = true;
-                Some(120)
-            }
-            // $18C5: Print decimal number R0 as R1 space-padded digits with attribute R3 at
-            // BACKTAB R4 (leaving R4 at the beginning of the written field).
-            0x18C5 => {
-                self.exec_print_number(cpu, false);
-                exec::return_r5(cpu);
-                Some(120)
-            }
-            // $18C6: Tail-call entry (`J $18C6`) for space-padded decimal print, returning via stack.
-            0x18C6 => {
-                self.exec_print_number(cpu, false);
-                cpu.r[6] = cpu.r[6].wrapping_sub(1);
-                cpu.r[7] = self.read(cpu.r[6]);
-                cpu.interruptible = true;
+            // $18C5 / $18C6: Print unsigned decimal `R0` in `R1` digits at BACKTAB `R4` with
+            // attribute `R3`, preserving `R4` and clearing `R0`. When `R3` bit 15 is set, prints
+            // left-justified with `0x0000` trailing cells; otherwise right-justified space-padded.
+            // Boundary-verified against Armor Battle, Treasure of Tarmin, and Crosswords.
+            0x18C5 | 0x18C6 => {
+                if (cpu.r[3] & 0x8000) != 0 {
+                    self.exec_print_number_left(cpu, true);
+                } else {
+                    self.exec_print_number_right(cpu, false);
+                }
+                cpu.r[0] = 0;
+                if pc == 0x18C6 {
+                    cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                    cpu.r[7] = self.read(cpu.r[6]);
+                    cpu.interruptible = true;
+                } else {
+                    exec::return_r5(cpu);
+                }
                 Some(120)
             }
             // $18FF / $1910: Get R0-digit number (1..=4) from keypad, echo to BACKTAB R1 with
@@ -852,14 +1008,42 @@ impl Bus {
                 Some(56)
             }
             // $1A2F: Compute 16-direction compass angle (`0..15`, CCW from East, screen +y = South)
-            // from signed `(dx = R0, dy = R1)`, returning direction in `R1`. Inverse of `$1629`.
-            // Proven by NHL Hockey, Slap Shot, and Space Battle.
+            // from signed `(dx = R0, dy = R1)` using EXEC's `1/4` and `3/4` slope ratio thresholds
+            // (`(0, 0) -> 1`), returning direction in `R1`. Boundary-verified against Deadly Dogs,
+            // Frog Bog, NASL Soccer, and NHL Hockey.
             0x1A2F => {
-                let dx = f32::from(cpu.r[0] as i16);
-                let dy = f32::from(cpu.r[1] as i16);
-                // atan2(-dy, dx) is 0 at East, +pi/2 at North (-y), +-pi at West, -pi/2 at South (+y).
-                let angle = (-dy).atan2(dx).rem_euclid(std::f32::consts::TAU);
-                let dir = (((angle / (std::f32::consts::TAU / 16.0)) + 0.5) as u16) & 0x0F;
+                let dx = i32::from(cpu.r[0] as i16);
+                let dy = i32::from(cpu.r[1] as i16);
+                let dir: u16 = if dx == 0 && dy == 0 {
+                    1
+                } else {
+                    let ax = dx.abs();
+                    let ay = dy.abs();
+                    // Quadrant octant step 0..=4 from horizontal axis toward vertical axis:
+                    // 0 = horiz, 1 = 22.5 deg, 2 = 45 deg, 3 = 67.5 deg, 4 = vert.
+                    let step = if ax >= ay {
+                        if 4 * ay < ax {
+                            0
+                        } else if 4 * ay <= 3 * ax {
+                            1
+                        } else {
+                            2
+                        }
+                    } else if 4 * ax < ay {
+                        4
+                    } else if 4 * ax <= 3 * ay {
+                        3
+                    } else {
+                        2
+                    };
+                    // Map (sign of dx, sign of -dy, step) onto 0..15 CCW from East (screen +y = S).
+                    match (dx >= 0, dy <= 0) {
+                        (true, true) => step,                // Q1: E (0) -> N (4)
+                        (false, true) => 8 - step,           // Q2: W (8) -> N (4)
+                        (false, false) => 8 + step,          // Q3: W (8) -> S (12)
+                        (true, false) => (16 - step) & 0x0F, // Q4: E (0) -> S (12)
+                    }
+                };
                 cpu.r[1] = dir;
                 cpu.flag_s = false;
                 cpu.flag_z = dir == 0;
@@ -905,6 +1089,18 @@ impl Bus {
                 cpu.interruptible = true;
                 Some(48)
             }
+            // $1DDB: Square `|R0|` into `R2` (`R2 = |R0| * |R0|`, clearing `R1`). Boundary-verified
+            // against Chip Shot, B-17 Bomber, and Deep Pockets.
+            0x1DDB => {
+                let a = (cpu.r[0] as i16).unsigned_abs();
+                let prod = a.wrapping_mul(a);
+                cpu.r[1] = 0;
+                cpu.r[2] = prod;
+                cpu.flag_s = (prod & 0x8000) != 0;
+                cpu.flag_z = prod == 0;
+                exec::return_r5(cpu);
+                Some(120)
+            }
             // $1DDC: Multiply R0 * R1 -> R2.
             0x1DDC => {
                 let prod = cpu.r[0].wrapping_mul(cpu.r[1]);
@@ -914,19 +1110,55 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(120)
             }
-            // $1DF8 / $1DFB: Unsigned divide R1 / R2 -> quotient in R0, remainder in R1.
+            // $1DDF: Multiply-accumulate `R2 += R0 * R1`, returning via `PULR R7`. Boundary-verified
+            // against Advanced Dungeons & Dragons (`$5901`).
+            0x1DDF => {
+                let prod = cpu.r[2].wrapping_add(cpu.r[0].wrapping_mul(cpu.r[1]));
+                cpu.r[1] = 0;
+                cpu.r[2] = prod;
+                cpu.flag_s = (prod & 0x8000) != 0;
+                cpu.flag_z = prod == 0;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[7] = self.read(cpu.r[6]);
+                cpu.interruptible = true;
+                Some(120)
+            }
+            // $1DF8 / $1DFB: Signed 16-bit divide `R1 / R2` -> signed quotient in `R0`, unsigned
+            // remainder in `R1`, `|R2|` in `R2`. `$1DF8` adds `(R2 >> 1)` (half-divisor rounding)
+            // to `R1` before dividing. Boundary-verified against Atlantis, Beauty & the Beast,
+            // Deep Pockets, Demon Attack, and Adventure.
             0x1DF8 | 0x1DFB => {
-                let dividend = cpu.r[1];
-                let divisor = cpu.r[2];
-                if let Some(q) = dividend.checked_div(divisor) {
-                    cpu.r[0] = q;
-                    cpu.r[1] = dividend % divisor;
+                let divisor_i = cpu.r[2] as i16;
+                let dividend_i = if pc == 0x1DF8 {
+                    (cpu.r[1] as i16).wrapping_add(divisor_i >> 1)
+                } else {
+                    cpu.r[1] as i16
+                };
+                let neg = (dividend_i < 0) ^ (divisor_i < 0);
+                let a = dividend_i.unsigned_abs();
+                let b = divisor_i.unsigned_abs();
+                cpu.r[2] = b;
+                if let Some(q) = a.checked_div(b) {
+                    cpu.r[0] = if neg { (-(q as i32)) as u16 } else { q };
+                    cpu.r[1] = a % b;
                 } else {
                     cpu.r[0] = 0xFFFF;
-                    cpu.r[1] = dividend;
+                    cpu.r[1] = a;
                 }
                 cpu.flag_s = (cpu.r[0] & 0x8000) != 0;
                 cpu.flag_z = cpu.r[0] == 0;
+                exec::return_r5(cpu);
+                Some(160)
+            }
+            // $1E23: Integer square root `R2 = isqrt(R1)`. Boundary-verified against Atlantis,
+            // Beauty & the Beast, Championship Tennis, and Chip Shot.
+            0x1E23 => {
+                let n = u32::from(cpu.r[1]);
+                let root = n.isqrt() as u16;
+                cpu.r[2] = root;
+                cpu.r[0] = 0;
+                cpu.flag_s = false;
+                cpu.flag_z = root == 0;
                 exec::return_r5(cpu);
                 Some(160)
             }
@@ -1491,8 +1723,9 @@ impl Bus {
     }
 
     /// Writes a NUL-terminated ASCII string at `R1` to BACKTAB starting at `R4` with attribute
-    /// word `R3` (`$1867`).
-    fn exec_print_string_ptr(&mut self, cpu: &mut Cp1610) {
+    /// word `R3` (`$1867` / `$186C`), preserving `R1` and all FG/BG attribute bits in `R3`, and
+    /// returning the address immediately past the NUL terminator.
+    fn exec_print_string_ptr(&mut self, cpu: &mut Cp1610) -> u16 {
         let attr = cpu.r[3];
         let mut src = cpu.r[1];
         let mut dst = cpu.r[4];
@@ -1503,15 +1736,16 @@ impl Bus {
                 break;
             }
             let card = ch.saturating_sub(0x20).min(95);
-            self.write(dst, (card << 3) | (attr & !0x07F8));
+            self.write(dst, (card << 3) | attr);
             dst = dst.wrapping_add(1);
         }
-        cpu.r[1] = src;
         cpu.r[4] = dst;
+        src
     }
 
     /// Writes an inline NUL-terminated ASCII string starting at `R5` to BACKTAB starting at `R4`
-    /// with attribute word `R3`, leaving `R5` pointing right after the NUL terminator (`$187B`).
+    /// with attribute word `R3`, leaving `R5` pointing right after the NUL terminator (`$187B` /
+    /// `$1871`).
     fn exec_print_string_inline(&mut self, cpu: &mut Cp1610) {
         let attr = cpu.r[3];
         let mut src = cpu.r[5];
@@ -1523,17 +1757,16 @@ impl Bus {
                 break;
             }
             let card = ch.saturating_sub(0x20).min(95);
-            self.write(dst, (card << 3) | (attr & !0x07F8));
+            self.write(dst, (card << 3) | attr);
             dst = dst.wrapping_add(1);
         }
         cpu.r[5] = src;
         cpu.r[4] = dst;
     }
 
-    /// Prints unsigned integer `R0` as `R1` decimal digits (1..=5) at BACKTAB `R4` with attribute
-    /// word `R3`. If `zero_pad` is `false` (`$18C5`), leading zeros become spaces and `R4` stays
-    /// at the beginning of the field.
-    fn exec_print_number(&mut self, cpu: &mut Cp1610, zero_pad: bool) {
+    /// Prints unsigned integer `R0` right-justified as `R1` decimal digits (`1..=5`) at BACKTAB
+    /// `R4` with attribute `R3` (preserving `R4` and all FG/BG bits of `R3`).
+    fn exec_print_number_right(&mut self, cpu: &mut Cp1610, zero_pad: bool) {
         let val = cpu.r[0];
         let digits = usize::from(cpu.r[1].clamp(1, 5));
         let attr = cpu.r[3];
@@ -1552,10 +1785,31 @@ impl Bus {
                 leading = false;
                 16 + d // GROM '0' is card 16
             };
-            self.write(start.wrapping_add(i as u16), (card << 3) | (attr & !0x07F8));
+            self.write(start.wrapping_add(i as u16), (card << 3) | attr);
         }
-        if zero_pad {
-            cpu.r[4] = start.wrapping_add(digits as u16);
+    }
+
+    /// Prints unsigned integer `R0` left-justified within `R1` cells (`1..=5`) at BACKTAB `R4`,
+    /// preserving `R4`. Digits carry `R3 | $8000`; trailing cells are `0x0000` when
+    /// `zero_trailing` is true (`$18C5` with `R3` bit 15 set) or `R3 & !$8000` (`$189E`/`$189F`).
+    fn exec_print_number_left(&mut self, cpu: &mut Cp1610, zero_trailing: bool) {
+        let val = cpu.r[0];
+        let width = usize::from(cpu.r[1].clamp(1, 5));
+        let attr = cpu.r[3];
+        let start = cpu.r[4];
+        let mut buf = [0u16; 5];
+        let mut n = val;
+        for slot in buf.iter_mut().take(width).rev() {
+            *slot = n % 10;
+            n /= 10;
+        }
+        let first_nz = buf[..width].iter().position(|&d| d != 0).unwrap_or(width.saturating_sub(1));
+        let shown = &buf[first_nz..width];
+        let digit_attr = attr | 0x8000;
+        let pad_word = if zero_trailing { 0x0000 } else { attr & !0x8000 };
+        for i in 0..width {
+            let w = if i < shown.len() { ((16 + shown[i]) << 3) | digit_attr } else { pad_word };
+            self.write(start.wrapping_add(i as u16), w);
         }
     }
 
