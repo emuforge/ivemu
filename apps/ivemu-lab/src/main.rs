@@ -97,8 +97,10 @@ struct Console {
 ///
 /// On Intellivision hardware, keypad keys share the 8-bit switch matrix with the disc and side
 /// buttons, so pressing a keypad key suppresses simultaneous disc/action lines to keep the port
-/// code valid. Leaving Player 2 idle prevents cartridges that scan both controllers (such as Pole
-/// Position's track menu) from seeing duplicate presses on the same frame.
+/// code valid. Keypad and action presses go to Player 1 only so cartridges scanning both
+/// controllers on menus (such as Pole Position) do not see duplicate keypad presses on the same
+/// frame, while disc motion is mirrored to Player 2 for two-player arena games (such as Triple
+/// Action).
 fn held(buttons: Buttons) -> Input {
     let Buttons { start, yes, no, right, left, up, down } = buttons;
     let mut keypad = 0u16;
@@ -112,8 +114,10 @@ fn held(buttons: Buttons) -> Input {
     } else {
         (Disc::from_dpad(up, down, left, right), yes)
     };
-    let ctrl = Controller { disc, action_top, action_left: false, action_right: false, keypad };
-    Input { left: ctrl, right: Controller::default() }
+    let left_ctrl =
+        Controller { disc, action_top, action_left: false, action_right: false, keypad };
+    let right_ctrl = Controller { disc, ..Controller::default() };
+    Input { left: left_ctrl, right: right_ctrl }
 }
 
 impl Machine for Console {
