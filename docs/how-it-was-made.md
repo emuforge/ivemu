@@ -52,9 +52,11 @@ The games are the person's own. They stay where they are and are only read.
    - Math, bit, memory, and string/number printing contracts (`$1628`/`$1629`, `$1669`/`$166A`,
      `$16DB`/`$16E6`, `$1738`, `$1758`, `$1784`/`$178C`, `$1867` to `$18C6`, `$1A2F`, `$1DDB` to
      `$1E23`).
-   - Live `$5002` process scheduler (`$0125` to `$0134`), slot-0 timers (`$1A5E`/`$1A61`/`$1A62`),
-     object management (`$16B2`, `$16CF`/`$16D5`, `$17AE`/`$17B3`, `$198D`/`$1992`), and homing
-     velocity math (`$19A1` to `$19AD`).
+   - Live 15-bit `$5002` process scheduler (`$0125` to `$0134`, reloading both period and word-3
+     status on expiry so `word 3` bit-7 entries auto-suspend as one-shots), slot-0 timers
+     (`$1A5E`/`$1A61`/`$1A62`), object management (`$141C`, `$16B2`, `$16CF`/`$16D5`,
+     `$17AE`/`$17B3`, `$198D`/`$1992`), object `[base+6]` completion callbacks (`desc + 2`),
+     descriptor collision dispatch (`desc + 6`), and homing velocity math (`$19A1` to `$19AD`).
    - Main-context dispatch (`$1FE8`/`$1FEC`), `$500D`/`$500E`/`$5013` header defaults, and
      synchronous `$14F1`/`$152F` hand-controller callback dispatch via `$1FF2` (`PULR R7`).
    - Mode-`$0C` SFX bytecode interpreter (`0x0`/`0x1`/`0x3`/`0x4`/`0x5` including all-channel

@@ -203,12 +203,16 @@ pub struct ExecState {
     pub pending_input: Option<(u16, u16, u16)>,
     /// Scheduled EXEC timer/process callbacks: `(target_addr, remaining_ticks)`.
     pub timers: [(u16, u16); 8],
-    /// Periodic `$5002` cartridge process table entries: `(addr, period, countdown)`.
+    /// Periodic `$5002` cartridge process table entries: `(addr, reload_lo, reload_hi_status)`.
     pub procs: [(u16, u16, u16); 8],
     /// Pending process callbacks queued for execution in the current 20 Hz tick.
     pub pending_procs: [u16; 8],
     /// Number of valid entries in `pending_procs`.
     pub pending_proc_len: u8,
+    /// Pending EXEC object completion/collision callbacks `(addr, r0, r1, r2, r3)`.
+    pub pending_obj_cbs: [(u16, u16, u16, u16, u16); 8],
+    /// Number of valid entries in `pending_obj_cbs`.
+    pub pending_obj_cb_len: u8,
     /// Unhandled EXEC entry points observed during execution (diagnostic only, not saved).
     pub unhandled_calls: Vec<(u16, u32)>,
 }
@@ -232,20 +236,17 @@ impl ExecState {
         self.procs = [(0, 0, 0); 8];
         self.pending_procs = [0; 8];
         self.pending_proc_len = 0;
+        self.pending_obj_cbs = [(0, 0, 0, 0, 0); 8];
+        self.pending_obj_cb_len = 0;
         self.unhandled_calls.clear();
     }
 
-    /// Loads periodic process entries from the cartridge's `$5002` process table.
-    pub fn init_procs(&mut self, entries: [(u16, u16); 8]) {
-        self.procs = [(0, 0, 0); 8];
+    /// Loads periodic process entries `(addr, reload_lo, reload_hi_status)` from the cartridge's
+    /// `$5002` process table.
+    pub fn init_procs(&mut self, entries: [(u16, u16, u16); 8]) {
+        self.procs = entries;
         self.pending_procs = [0; 8];
         self.pending_proc_len = 0;
-        for (slot, (addr, period)) in self.procs.iter_mut().zip(entries) {
-            if addr != 0 {
-                let p = period.max(1);
-                *slot = (addr, p, p);
-            }
-        }
     }
 
     /// Enqueues a process callback address if not already queued and space remains.
@@ -270,6 +271,32 @@ impl ExecState {
         }
         self.pending_procs[len - 1] = 0;
         self.pending_proc_len -= 1;
+        Some(next)
+    }
+
+    /// Enqueues an EXEC object completion/collision callback `(addr, r0, r1, r2, r3)` if space
+    /// remains and an identical entry is not already pending.
+    pub fn push_pending_obj_cb(&mut self, entry: (u16, u16, u16, u16, u16)) {
+        let len = usize::from(self.pending_obj_cb_len);
+        if len >= self.pending_obj_cbs.len() || self.pending_obj_cbs[..len].contains(&entry) {
+            return;
+        }
+        self.pending_obj_cbs[len] = entry;
+        self.pending_obj_cb_len += 1;
+    }
+
+    /// Pops the next queued EXEC object callback in FIFO order.
+    pub fn pop_pending_obj_cb(&mut self) -> Option<(u16, u16, u16, u16, u16)> {
+        let len = usize::from(self.pending_obj_cb_len);
+        if len == 0 {
+            return None;
+        }
+        let next = self.pending_obj_cbs[0];
+        for i in 1..len {
+            self.pending_obj_cbs[i - 1] = self.pending_obj_cbs[i];
+        }
+        self.pending_obj_cbs[len - 1] = (0, 0, 0, 0, 0);
+        self.pending_obj_cb_len -= 1;
         Some(next)
     }
 
@@ -468,5 +495,13 @@ impl Stateful for ExecState {
             slot.state(io);
         }
         self.pending_proc_len.state(io);
+        for slot in &mut self.pending_obj_cbs {
+            slot.0.state(io);
+            slot.1.state(io);
+            slot.2.state(io);
+            slot.3.state(io);
+            slot.4.state(io);
+        }
+        self.pending_obj_cb_len.state(io);
     }
 }

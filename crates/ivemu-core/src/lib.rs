@@ -955,4 +955,166 @@ mod tests {
         assert_eq!(c.cpu.r[2], 16); // dur 4 (8) * tempo 2
         assert_eq!(c.bus.system_ram[0x015F], 0x5141);
     }
+
+    #[test]
+    fn exec_proc_table_reloads_status_oneshot_and_counts_15bit_periods() {
+        let mut words = vec![0u16; 4096];
+        // $5002 process table at $501C, $5004 MAIN at $5040, $500A title at $5030.
+        words[0x0002] = 0x1C;
+        words[0x0003] = 0x50;
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+
+        // Proc 0 ($501C): one-shot (period=3, word3=$80) -> $5050 increments $0160 and returns.
+        words[0x001C] = 0x50;
+        words[0x001D] = 0x50;
+        words[0x001E] = 3;
+        words[0x001F] = 0x80;
+
+        // Proc 1 ($5020): 15-bit periodic (period_lo=2, word3=$01 -> 258 ticks) -> $5060.
+        words[0x0020] = 0x60;
+        words[0x0021] = 0x50;
+        words[0x0022] = 2;
+        words[0x0023] = 0x01;
+        // Terminator.
+        words[0x0024] = 0;
+        words[0x0025] = 0;
+
+        // $5040 MAIN: enable proc 0 via JSR R5, $1844 (R1=$501C), then return to EXEC loop.
+        words[0x0040] = 0x0275; // PSHR R5
+        words[0x0041] = 0x0001; // SDBD
+        words[0x0042] = 0x02B9; // MVII #$501C, R1
+        words[0x0043] = 0x001C;
+        words[0x0044] = 0x0050;
+        words[0x0045] = 0x0004; // JSR R5, $1844
+        words[0x0046] = 0x0118;
+        words[0x0047] = 0x0044;
+        words[0x0048] = 0x02B7; // PULR R7
+
+        // $5050 proc 0 callback: increment $0160 and return via JR R5.
+        words[0x0050] = 0x0280; // MVI $0160, R0
+        words[0x0051] = 0x0160;
+        words[0x0052] = 0x0008; // INCR R0
+        words[0x0053] = 0x0240; // MVO R0, $0160
+        words[0x0054] = 0x0160;
+        words[0x0055] = 0x00AF; // JR R5
+
+        // $5060 proc 1 callback: increment $0161 and return via JR R5.
+        words[0x0060] = 0x0280; // MVI $0161, R0
+        words[0x0061] = 0x0161;
+        words[0x0062] = 0x0008; // INCR R0
+        words[0x0063] = 0x0240; // MVO R0, $0161
+        words[0x0064] = 0x0161;
+        words[0x0065] = 0x00AF; // JR R5
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        // Dismiss title screen into RunningGame.
+        let mut press = Input::default();
+        press.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { press } else { Input::default() });
+        }
+        // Run 40 frames (~13 ticks at 20 Hz): proc 0 (period 3, word3=$80) must fire ONCE
+        // and auto-suspend by reloading $0125=3, $0126=$80. Proc 1 ($0102 = 258 ticks) must
+        // borrow from high byte ($01 -> $00) without firing yet.
+        for _ in 0..40 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x60], 1, "word3=$80 one-shot proc must fire only once");
+        assert_eq!(c.bus.scratch_ram[0x25], 3);
+        assert_eq!(c.bus.scratch_ram[0x26], 0x80);
+        assert_eq!(c.bus.scratch_ram[0x61], 0, "15-bit proc must not fire early on low-byte zero");
+        assert_eq!(c.bus.scratch_ram[0x28], 0x00, "15-bit high byte must borrow 0x01 -> 0x00");
+    }
+
+    #[test]
+    fn exec_object_timer_completion_and_collision_callbacks_dispatch() {
+        let mut words = vec![0u16; 4096];
+        // $5000 mob_pic_base = $5200, $5004 MAIN = $5040, $500A title = $5030.
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52;
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+
+        // $5040 MAIN: return directly to EXEC main loop.
+        words[0x0040] = 0x00AF; // JR R5
+
+        // $5050 completion callback: store R0 into $0162, R1 low byte into $0163, return JR R5.
+        words[0x0050] = 0x0240; // MVO R0, $0162
+        words[0x0051] = 0x0162;
+        words[0x0052] = 0x0241; // MVO R1, $0163
+        words[0x0053] = 0x0163;
+        words[0x0054] = 0x00AF; // JR R5
+
+        // $5060 collision callback: store R0 into $0164, R3 (target mob) into $0165, return JR R5.
+        words[0x0060] = 0x0240; // MVO R0, $0164
+        words[0x0061] = 0x0164;
+        words[0x0062] = 0x0243; // MVO R3, $0165
+        words[0x0063] = 0x0165;
+        words[0x0064] = 0x00AF; // JR R5
+
+        // $5100 EXEC object descriptor: completion callback $5050 at desc+2, 1 frame, pic 0,
+        // 1 collision rule (2 words) at desc+6 matching target MOB 1 (`(0 << 1) | 1`) -> $5060.
+        words[0x0100] = 0x0300;
+        words[0x0101] = 0x0000;
+        words[0x0102] = 0x0050;
+        words[0x0103] = 0x0050;
+        words[0x0104] = 0x0001;
+        words[0x0105] = 0x0000;
+        words[0x0106] = 0x0002; // 2 words = 1 rule
+        words[0x0107] = 0x0060; // low byte of $5060, high bits = 0
+        words[0x0108] = 0x0150; // high byte of $5060, high bits = 1 -> target_bit = 1
+
+        // Solid 16-row sprite bitmap at $5200.
+        for i in 0..16 {
+            words[0x0200 + i] = 0x00FF;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        let mut press = Input::default();
+        press.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { press } else { Input::default() });
+        }
+
+        // Configure OBJ 6 ($034D = system_ram[0x014D..]) with zero velocity, timer=2 ticks,
+        // word5=$0200, and verify $141C marks word5 bit 15.
+        let b = 0x011D + 6 * 8;
+        c.bus.system_ram[b] = 0x1847; // VIS + INTR + YRES + white
+        c.bus.system_ram[b + 1] = 0x5100;
+        c.bus.system_ram[b + 2] = 0x3000;
+        c.bus.system_ram[b + 3] = 0x3000;
+        c.bus.system_ram[b + 4] = 0x0000;
+        c.bus.system_ram[b + 5] = 0x0200;
+        c.bus.system_ram[b + 6] = 0x0002;
+        c.cpu.r[0] = 6;
+        c.cpu.r[5] = 0x1FEC;
+        c.cpu.set_pc(0x141C);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.bus.system_ram[b + 5], 0x8200);
+
+        // Simulate STIC collision latch on MOB 6 hitting MOB 1 (bit 1).
+        c.bus.stic.regs[0x18 + 6] = 1 << 1;
+
+        for _ in 0..10 {
+            c.run_frame(Input::default());
+        }
+        // Both collision callback ($5060) and timer completion callback ($5050) must have fired.
+        assert_eq!(c.bus.scratch_ram[0x64], 6);
+        assert_eq!(c.bus.scratch_ram[0x65], 1);
+        assert_eq!(c.bus.scratch_ram[0x62], 6);
+        assert_eq!(c.bus.scratch_ram[0x63], 0x4D); // low byte of $034D
+        assert_eq!(c.bus.system_ram[b + 6], 0);
+        assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
+    }
 }

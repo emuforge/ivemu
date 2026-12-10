@@ -68,7 +68,12 @@ State is kept directly in Intellivision Scratchpad (`$0100` to `$01EF`) and Syst
    MOB record `$031D + m*8` onto fixed double-resolution GRAM card `62 - m*2` (`62, 60, ..., 48`)
    and translates EXEC `[base+0]` attribute bits into STIC registers: bit 13 (`XSIZE`), bit 12
    (`VIS`), bit 11 (`INTR`), bit 10 (`YFLIP`), bit 9 (`XFLIP`), bit 8 (`YSIZE4`), bit 7 (`YSIZE2`),
-   bit 6 (`YRES`), bit 4 (`FG[3]`), and bits 2..0 (`FG[2:0]`).
+   bit 6 (`YRES`), bit 4 (`FG[3]`), and bits 2..0 (`FG[2:0]`). On each 20 Hz tick, EXEC steps
+   15-bit `$5002` process countdowns in `$0125` to `$0134` (reloading both low period and word 3
+   status on expiry so `word 3` bit 7 entries auto-suspend as one-shots), decrements object
+   `[base+6]` step/timer countdowns (invoking any ROM descriptor completion callback at `desc + 2`),
+   and dispatches STIC hardware collision latches (`$0018` to `$001F`) against descriptor rule
+   tables at `desc + 6`.
 
 ## Implemented EXEC routines
 
@@ -85,7 +90,8 @@ at entry and return without reading or copying any ROM bytes.
 | `$1126`, `$1127`, `$114E`, `$1150` | EXEC VBlank routine (`$1126` via `JR R5`; `$1127`/`$114E`/`$1150` tail-jumps via `PULR R7`) |
 | `$1154` | Copy active EXEC MOB records to STIC `$0000` to `$001F` (`R1=2` -> 0..3, `R1=1` -> 4..7) and clear collision latches |
 | `$11FA`, `$17D5` | Per-frame EXEC MOB/STIC sync called from custom game loops |
-| `$141C`, `$1937` | EXEC object-schedule / keypad callback helpers (`JR R5`) |
+| `$141C` | Activate/recompute EXEC object `R0 & 7` (marks `[base+5]` bit 15 when non-zero) |
+| `$1937` | EXEC keypad callback helper (`JR R5`) |
 | `$1477` | Scaled velocity step: `delta = (R0 as i16) >> 5; R1 += delta; R0 = delta` |
 | `$14F1`, `$152F` | Hand-controller scanner, `$011F/$0120` debounce, and synchronous `$035D` callback dispatch (returning via `$1FF2` `PULR R7`) |
 | `$1607`, `$160A` | Built-in short click/tick sound effect (`$160E`, priority `$80`, envelope-decayed) |
@@ -104,7 +110,7 @@ at entry and return without reading or copying any ROM bytes.
 | `$1784`, `$178C` | Squared Euclidean distance `dx^2 + dy^2` |
 | `$17AE`, `$17B3`, `$17B4` | Deactivate single MOB (`[R1+1] = 0`) or all 8 MOBs |
 | `$17C0`, `$17C1` | Coroutine register-save prologues (`R0..R4` / `R1..R4`) with native CP1610 restore epilogue |
-| `$17FE`, `$181E`, `$1831`, `$1838`, `$1844` | Live `$5002` process table management backed by `$0125` to `$0134` (init, start, countdown, stop, resume) |
+| `$17FE`, `$181E`, `$1831`, `$1838`, `$1844` | Live 15-bit `$5002` process table management backed by `$0125` to `$0134` (init, start, countdown, stop, resume, and word-3 one-shot reload on expiry) |
 | `$1867`, `$186C`, `$1871`, `$187B` | Print NUL-terminated ASCII string from `R1` or inline `R5` to BACKTAB `R4` preserving all FG/BG attribute bits |
 | `$189E`, `$189F`, `$18AD`, `$18C5`, `$18C6` | Print unsigned decimal `R0` in `R1` digits at BACKTAB `R4` (left/right, zero/space padded, preserving `R4`) |
 | `$18FF`, `$1910` | Keypad digit entry with BACKTAB echo |

@@ -87,6 +87,51 @@ fn script_input(frame: usize) -> Input {
     Input { left, right: Controller::default() }
 }
 
+/// Parses a comma-separated input script `start-end:tok+tok,...` for frame `frame`.
+/// Tokens: `n,s,e,w,ne,nw,se,sw,act,actl,actr,enter,clear,k0..k9`.
+fn parse_script_input(spec: &str, frame: usize) -> Input {
+    let mut left = Controller::default();
+    for segment in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((range, actions)) = segment.split_once(':') else { continue };
+        let Some((lo, hi)) = range.split_once('-') else { continue };
+        let (Ok(lo), Ok(hi)) = (lo.trim().parse::<usize>(), hi.trim().parse::<usize>()) else {
+            continue;
+        };
+        if !(lo..hi).contains(&frame) {
+            continue;
+        }
+        for tok in actions.split('+').map(str::trim) {
+            match tok {
+                "n" => left.disc = Disc::N,
+                "s" => left.disc = Disc::S,
+                "e" => left.disc = Disc::E,
+                "w" => left.disc = Disc::W,
+                "ne" => left.disc = Disc::Ne,
+                "nw" => left.disc = Disc::Nw,
+                "se" => left.disc = Disc::Se,
+                "sw" => left.disc = Disc::Sw,
+                "act" => left.action_top = true,
+                "actl" => left.action_left = true,
+                "actr" => left.action_right = true,
+                "enter" => left.keypad |= 1 << 11,
+                "clear" => left.keypad |= 1 << 9,
+                "k0" => left.keypad |= 1 << 10,
+                "k1" => left.keypad |= 1 << 0,
+                "k2" => left.keypad |= 1 << 1,
+                "k3" => left.keypad |= 1 << 2,
+                "k4" => left.keypad |= 1 << 3,
+                "k5" => left.keypad |= 1 << 4,
+                "k6" => left.keypad |= 1 << 5,
+                "k7" => left.keypad |= 1 << 6,
+                "k8" => left.keypad |= 1 << 7,
+                "k9" => left.keypad |= 1 << 8,
+                _ => {}
+            }
+        }
+    }
+    Input { left, right: Controller::default() }
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
@@ -234,7 +279,34 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         eprintln!("inspect requires a ROM path");
         return ExitCode::FAILURE;
     };
-    let frames: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(150);
+    let mut frames: usize = 150;
+    let mut script_spec: Option<String> = None;
+    let mut trace_play = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse().ok()) {
+                    frames = v;
+                }
+            }
+            "--script" => {
+                i += 1;
+                script_spec = args.get(i).cloned();
+            }
+            "--trace-play" => {
+                trace_play = true;
+            }
+            "--backtab" => {}
+            other => {
+                if let Ok(v) = other.parse::<usize>() {
+                    frames = v;
+                }
+            }
+        }
+        i += 1;
+    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -254,8 +326,38 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         console.cartridge().layout_name(),
         console.cartridge().rom_words()
     );
+    let mut prev_state = (0u16, 0u8, 0u16);
+    let mut prev_mob0 = (0u16, 0u16);
     for f in 0..frames {
-        console.run_frame(script_input(f));
+        let inp = if let Some(ref spec) = script_spec {
+            parse_script_input(spec, f)
+        } else {
+            script_input(f)
+        };
+        console.run_frame(inp);
+        if trace_play {
+            let tbl = console.bus.system_ram[0x015D];
+            let s76 = console.bus.scratch_ram[0x76];
+            let s73 = console.bus.scratch_ram[0x73];
+            let isr_v = u16::from(console.bus.scratch_ram[0])
+                | (u16::from(console.bus.scratch_ram[1]) << 8);
+            let cur = (tbl, s76, isr_v);
+            let sp = console.cpu.sp();
+            let m0x = console.bus.stic.regs[0] & 0xFF;
+            let m0y = console.bus.stic.regs[8] & 0x7F;
+            let jumped = m0x.abs_diff(prev_mob0.0) > 6 || m0y.abs_diff(prev_mob0.1) > 6;
+            if cur != prev_state || jumped || !(0x02F0..=0x0318).contains(&sp) || f % 60 == 0 {
+                let lives = (console.bus.system_ram[11 * 20] >> 3) & 0xFF;
+                let m3x = console.bus.stic.regs[3] & 0xFF;
+                let m3y = console.bus.stic.regs[11] & 0x7F;
+                println!(
+                    "  f={f:4} PC=${:04X} SP=${sp:04X} isr=${isr_v:04X} $035D=${tbl:04X} $0176=${s76:02X} $0173=${s73:02X} lives={lives} M0=({m0x:3},{m0y:3}) M3=({m3x:3},{m3y:3})",
+                    console.cpu.pc(),
+                );
+                prev_state = cur;
+            }
+            prev_mob0 = (m0x, m0y);
+        }
     }
     let hdr = console.bus.exec_state.header;
     let isr = u16::from(console.bus.scratch_ram[0]) | (u16::from(console.bus.scratch_ram[1]) << 8);

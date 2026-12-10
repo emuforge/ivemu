@@ -408,6 +408,16 @@ impl Bus {
                     cpu.flag_i = true;
                     cpu.interruptible = true;
                     Some(24)
+                } else if let Some((cb, r0, r1, r2, r3)) = self.exec_state.pop_pending_obj_cb() {
+                    cpu.r[0] = r0;
+                    cpu.r[1] = r1;
+                    cpu.r[2] = r2;
+                    cpu.r[3] = r3;
+                    cpu.r[5] = exec::CALLBACK_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(24)
                 } else if let Some(cb) = self.exec_state.pop_pending_proc() {
                     cpu.r[0] = 0;
                     cpu.r[1] = 0;
@@ -429,6 +439,15 @@ impl Bus {
                     cpu.r[0] = arg_r0;
                     cpu.r[1] = player;
                     cpu.r[2] = player;
+                    cpu.r[5] = exec::CALLBACK_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else if let Some((cb, r0, r1, r2, r3)) = self.exec_state.pop_pending_obj_cb() {
+                    cpu.r[0] = r0;
+                    cpu.r[1] = r1;
+                    cpu.r[2] = r2;
+                    cpu.r[3] = r3;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -506,8 +525,14 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(64)
             }
-            // $141C: EXEC object/collision helper (invoked via JSR R5).
+            // $141C: Activate/recompute EXEC object `R0 & 7` (marks word 5 bit 15 when an
+            // animation/timer word is non-zero). Boundary-verified against BurgerTime.
             0x141C => {
+                let m = usize::from(cpu.r[0] & 7);
+                let base = 0x011D + m * 8;
+                if self.system_ram[base + 5] != 0 {
+                    self.system_ram[base + 5] |= 0x8000;
+                }
                 exec::return_r5(cpu);
                 Some(48)
             }
@@ -2090,7 +2115,7 @@ impl Bus {
     /// `exec_state.procs`, returning `(end_scratch_addr, end_table_addr)`.
     fn load_exec_proc_table(&mut self) -> (u16, u16) {
         let proc_table = self.exec_state.header.process_table;
-        let mut entries = [(0u16, 0u16); 8];
+        let mut entries = [(0u16, 0u16, 0u16); 8];
         let mut count = 0usize;
         let mut ptr = proc_table;
         if proc_table >= 0x4800 && self.cartridge.is_mapped(proc_table) {
@@ -2100,12 +2125,12 @@ impl Bus {
                     ptr = ptr.wrapping_add(2);
                     break;
                 }
-                let period = (self.read(ptr.wrapping_add(2)) & 0x00FF) as u8;
+                let period_lo = (self.read(ptr.wrapping_add(2)) & 0x00FF) as u8;
                 let init_status = (self.read(ptr.wrapping_add(3)) & 0x00FF) as u8;
                 ptr = ptr.wrapping_add(4);
-                self.scratch_ram[0x25 + count * 2] = period;
+                self.scratch_ram[0x25 + count * 2] = period_lo;
                 self.scratch_ram[0x26 + count * 2] = init_status;
-                entries[count] = (addr, u16::from(period).max(1));
+                entries[count] = (addr, u16::from(period_lo), u16::from(init_status));
                 count += 1;
             }
         }
@@ -2115,7 +2140,16 @@ impl Bus {
 
     /// Maps a `$5002` process-table entry pointer `r1` to its slot index `0..8`.
     fn proc_slot_for(&self, r1: u16) -> Option<usize> {
-        let base = self.exec_state.header.process_table;
+        let mut base = self.exec_state.header.process_table;
+        if base < 0x4800 {
+            let hdr = self.system_ram[0x00F0];
+            if hdr >= 0x4800 && self.cartridge.is_mapped(hdr) {
+                base = exec::read_bidecle(
+                    |a| self.cartridge.read(a).unwrap_or(0),
+                    hdr.wrapping_add(2),
+                );
+            }
+        }
         if base < 0x4800 || r1 < base {
             return None;
         }
@@ -2126,11 +2160,17 @@ impl Bus {
 
     /// Advances active `$5002` process countdowns in `scratch_ram[$0125..=$0134]` by one 20 Hz
     /// tick and queues due callbacks (including `$1A71` one-shot timers stored at `$0143/$0144`).
+    ///
+    /// Each slot holds a 15-bit little-endian countdown across `$0125 + k*2` (low 8 bits) and
+    /// `$0126 + k*2` bits 6..0 (high 7 bits), with bit 7 of `$0126 + k*2` indicating suspended.
+    /// On expiry, both bytes are reloaded from the ROM `$5002` entry (words 2 and 3), so entries
+    /// with bit 7 set in word 3 (e.g. BurgerTime's `$52FC` level-start delay) automatically
+    /// re-suspend as one-shots after firing once.
     fn tick_exec_procs(&mut self) {
         let mut due = [0u16; 8];
         let mut due_len = 0usize;
         for k in 0..8 {
-            let (cb, period) = (self.exec_state.procs[k].0, self.exec_state.procs[k].1);
+            let (cb, reload_lo, reload_hi_status) = self.exec_state.procs[k];
             let status = self.scratch_ram[0x26 + k * 2];
             if (status & 0x80) != 0 {
                 continue;
@@ -2140,7 +2180,7 @@ impl Bus {
             if cb == 0 && !is_oneshot {
                 continue;
             }
-            let cnt = self.scratch_ram[0x25 + k * 2];
+            let cnt = u16::from(self.scratch_ram[0x25 + k * 2]) | (u16::from(status & 0x7F) << 8);
             let next = cnt.saturating_sub(1);
             if next == 0 {
                 if is_oneshot {
@@ -2153,14 +2193,16 @@ impl Bus {
                         due_len += 1;
                     }
                 } else {
-                    self.scratch_ram[0x25 + k * 2] = (period.max(1) & 0xFF) as u8;
+                    self.scratch_ram[0x25 + k * 2] = (reload_lo & 0xFF) as u8;
+                    self.scratch_ram[0x26 + k * 2] = (reload_hi_status & 0xFF) as u8;
                     if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
                         due[due_len] = cb;
                         due_len += 1;
                     }
                 }
             } else {
-                self.scratch_ram[0x25 + k * 2] = next;
+                self.scratch_ram[0x25 + k * 2] = (next & 0xFF) as u8;
+                self.scratch_ram[0x26 + k * 2] = ((next >> 8) & 0x7F) as u8;
             }
         }
         for &addr in &due[..due_len] {
@@ -2306,37 +2348,87 @@ impl Bus {
             let mut x_fp = self.system_ram[base + 2];
             let mut y_fp = self.system_ram[base + 3];
             let vel = self.system_ram[base + 4];
+            let use_exec_gram = has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
             if attr != 0 && (x_fp | y_fp) != 0 {
-                // Step packed `(vx_i8 << 8 | vy_i8)` velocity on EXEC's 20 Hz tick for active
-                // objects (`desc != 0`), honoring `$19A1`/`$19A8`/`$19AD` homing step countdowns
-                // in `[base + 6]`.
-                if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 && vel != 0 {
-                    let vx = i32::from((vel >> 8) as u8 as i8) << 3;
-                    let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
-                    x_fp = (i32::from(x_fp) + vx) as u16;
-                    y_fp = (i32::from(y_fp) + vy) as u16;
-                    self.system_ram[base + 2] = x_fp;
-                    self.system_ram[base + 3] = y_fp;
+                // Step packed `(vx_i8 << 8 | vy_i8)` velocity and `[base + 6]` step/timer
+                // countdowns on EXEC's 20 Hz tick for active objects (`desc != 0`). When a
+                // countdown reaches zero, stop homing motion (snapping to `[base + 7]`) and
+                // dispatch any ROM descriptor completion callback at `desc + 2`.
+                if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 {
+                    if vel != 0 {
+                        let vx = i32::from((vel >> 8) as u8 as i8) << 3;
+                        let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
+                        x_fp = (i32::from(x_fp) + vx) as u16;
+                        y_fp = (i32::from(y_fp) + vy) as u16;
+                        self.system_ram[base + 2] = x_fp;
+                        self.system_ram[base + 3] = y_fp;
+                    }
+                    if (self.system_ram[base + 5] & 0x8000) != 0 {
+                        self.system_ram[base + 5] &= !0x8000;
+                    }
                     let steps = self.system_ram[base + 6];
                     if steps > 0 {
                         let rem = steps - 1;
                         self.system_ram[base + 6] = rem;
                         if rem == 0 {
-                            self.system_ram[base + 4] = 0;
-                            let target = self.system_ram[base + 7];
-                            if target != 0 {
-                                x_fp = target & 0xFF00;
-                                y_fp = (target & 0x00FF) << 8;
-                                self.system_ram[base + 2] = x_fp;
-                                self.system_ram[base + 3] = y_fp;
+                            if vel != 0 {
+                                self.system_ram[base + 4] = 0;
+                                let target = self.system_ram[base + 7];
+                                if target != 0 {
+                                    x_fp = target & 0xFF00;
+                                    y_fp = (target & 0x00FF) << 8;
+                                    self.system_ram[base + 2] = x_fp;
+                                    self.system_ram[base + 3] = y_fp;
+                                }
+                            }
+                            if use_exec_gram {
+                                let cb = exec::read_bidecle(|a| self.read(a), desc.wrapping_add(2));
+                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                    self.exec_state.push_pending_obj_cb((
+                                        cb,
+                                        m as u16,
+                                        0x031D + (m as u16) * 8,
+                                        0,
+                                        0,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
-                let use_exec_gram =
-                    has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
+
+                // Dispatch EXEC descriptor collision callbacks (`desc + 6` rule table) from
+                // STIC hardware collision latches (`$0018..=$001F`), then clear the latch.
+                if !via_bus && use_exec_gram && x != 0 {
+                    let coll = self.stic.regs[0x18 + m] & 0x03FF;
+                    if coll != 0 {
+                        let rule_words = self.read(desc.wrapping_add(6));
+                        if rule_words > 0 && rule_words <= 32 && rule_words.is_multiple_of(2) {
+                            let pairs = usize::from(rule_words / 2);
+                            for i in 0..pairs {
+                                let a = desc.wrapping_add(7 + (i as u16) * 2);
+                                let w_lo = self.read(a);
+                                let w_hi = self.read(a.wrapping_add(1));
+                                let target_bit = (((w_lo >> 8) & 0x03) << 1) | ((w_hi >> 8) & 0x03);
+                                if target_bit < 10 && (coll & (1u16 << target_bit)) != 0 {
+                                    let cb = (w_lo & 0x00FF) | ((w_hi & 0x00FF) << 8);
+                                    if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                        self.exec_state.push_pending_obj_cb((
+                                            cb,
+                                            m as u16,
+                                            0x031D + (m as u16) * 8,
+                                            0x031D + (target_bit & 7) * 8,
+                                            target_bit,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        self.stic.regs[0x18 + m] = 0;
+                    }
+                }
 
                 let (x_reg, y_reg, a_reg) = if use_exec_gram {
                     let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
@@ -2426,6 +2518,10 @@ impl Bus {
                 self.write(8 + m as u16, 0);
                 self.write(16 + m as u16, 0);
                 self.write(24 + m as u16, 0);
+            } else if use_exec_gram {
+                // Hide EXEC-managed objects whose coordinates were cleared to (0, 0) (e.g.
+                // BurgerTime pepper cloud expiry via `$6A1C`), without disturbing non-EXEC games.
+                self.stic.write(m as u16, 0, true);
             }
         }
     }
