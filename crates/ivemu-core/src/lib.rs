@@ -1506,4 +1506,108 @@ mod tests {
         assert_eq!(c.bus.psg.read(11), 0x0D);
         assert_eq!(c.bus.scratch_ram[0x49], 0);
     }
+
+    #[test]
+    fn exec_header_500e_fg_bg_applies_on_exec_vblank_but_not_custom_isr_takeover() {
+        // Case 1: Cartridge with `$500E = 1` that immediately installs its own VBlank ISR (like
+        // Pitfall! and River Raid) must remain in Color Stack mode (`fg_bg_mode == false`).
+        let mut custom_words = vec![0u16; 4096];
+        custom_words[0x0004] = 0x40;
+        custom_words[0x0005] = 0x50; // MAIN = $5040
+        custom_words[0x000A] = 0x30;
+        custom_words[0x000B] = 0x50;
+        custom_words[0x000E] = 0x0001; // $500E = 1
+        custom_words[0x0030] = 82;
+        // $5040 MAIN: DIS; MVII #$60, R0; MVO R0, $0100; MVII #$50, R0; MVO R0, $0101; EIS; B $504A
+        custom_words[0x0040] = 0x0003; // DIS
+        custom_words[0x0041] = 0x02B8; // MVII #$60, R0
+        custom_words[0x0042] = 0x0060;
+        custom_words[0x0043] = 0x0240; // MVO R0, $0100
+        custom_words[0x0044] = 0x0100;
+        custom_words[0x0045] = 0x02B8; // MVII #$50, R0
+        custom_words[0x0046] = 0x0050;
+        custom_words[0x0047] = 0x0240; // MVO R0, $0101
+        custom_words[0x0048] = 0x0101;
+        custom_words[0x0049] = 0x0002; // EIS
+        custom_words[0x004A] = 0x0220; // B -1 (self loop)
+        custom_words[0x004B] = 0x0001;
+        // $5060 custom ISR: MVO R0, $0020; JR R5
+        custom_words[0x0060] = 0x0240;
+        custom_words[0x0061] = 0x0020;
+        custom_words[0x0062] = 0x00AF;
+
+        let bytes: Vec<u8> = custom_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        let mut act = Input::default();
+        act.left.action_top = true;
+        for f in 0..20 {
+            c.run_frame(if f == 12 { act } else { Input::default() });
+        }
+        assert!(
+            !c.bus.stic.fg_bg_mode,
+            "custom-ISR cartridge with $500E=1 must stay in Color Stack mode"
+        );
+
+        // Case 2: Cartridge with `$500E = 1` that keeps EXEC's default VBlank ISR (like Lock 'N'
+        // Chase, Auto Racing, Checkers) must enter FG/BG mode on the first RunningGame VBlank.
+        let mut exec_words = vec![0u16; 4096];
+        exec_words[0x0004] = 0x40;
+        exec_words[0x0005] = 0x50;
+        exec_words[0x000A] = 0x30;
+        exec_words[0x000B] = 0x50;
+        exec_words[0x000E] = 0x0001;
+        exec_words[0x0030] = 82;
+        exec_words[0x0040] = 0x00AF; // MAIN: JR R5 (returns to EXEC main loop)
+
+        let bytes2: Vec<u8> = exec_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c2 = Console::load(&bytes2, &Settings::standard()).unwrap();
+        for f in 0..20 {
+            c2.run_frame(if f == 12 { act } else { Input::default() });
+        }
+        assert!(
+            c2.bus.stic.fg_bg_mode,
+            "EXEC-driven cartridge with $500E=1 must switch to FG/BG mode on first RunningGame VBlank"
+        );
+    }
+
+    #[test]
+    fn exec_1f35_resolves_bg_pic_base_live_from_02f0_header_pointer() {
+        let mut words = vec![0u16; 4096];
+        // Header 1 at $5000: bg_pic_base = $5200 (0xAA pattern).
+        words[0x0004] = 0x80;
+        words[0x0005] = 0x50;
+        words[0x0006] = 0x00;
+        words[0x0007] = 0x52;
+        words[0x000A] = 0x70;
+        words[0x000B] = 0x50;
+        words[0x0070] = 82;
+
+        // Header 2 at $5036 (Thunder Castle layout): bg_pic_base = $5300 (0x55 pattern).
+        words[0x0036 + 6] = 0x00;
+        words[0x0036 + 7] = 0x53;
+
+        // $5080 MAIN: JR R5.
+        words[0x0080] = 0x00AF;
+
+        // $5100 GRAM table: 1 card from bg_pic_base index 0.
+        words[0x0100] = 1;
+        words[0x0101] = 0x0000;
+
+        for i in 0..8 {
+            words[0x0200 + i] = 0x00AA;
+            words[0x0300 + i] = 0x0055;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        // Switch $02F0 to Header 2's MOB table pointer ($5036 + $14 = $504A).
+        c.bus.system_ram[0x00F0] = 0x504A;
+        c.cpu.r[4] = 0x5080;
+        c.cpu.r[5] = 0x5100;
+        c.cpu.set_pc(0x1F35);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+
+        assert_eq!(c.cpu.pc(), 0x5080);
+        assert_eq!(&c.bus.gram[0..8], &[0x55; 8]);
+    }
 }

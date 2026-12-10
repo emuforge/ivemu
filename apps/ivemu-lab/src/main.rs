@@ -89,15 +89,16 @@ struct Console {
     console: Intv,
 }
 
-/// Maps lab probe buttons onto Intellivision hand controller inputs:
+/// Maps lab probe buttons onto Intellivision Player 1 (left) hand controller inputs:
 /// - `start`: Keypad `1` (selects 1-player / speed 1 on Mattel and licensed setup screens)
 /// - `yes`: Top side action button (advances EXEC title screen & fires in-game)
 /// - `no`: Keypad Enter (confirms prompts that expect `1` followed by Enter)
-/// - `up`/`down`/`left`/`right`: 8-way control disc on Player 1 (and Player 2 when idle)
+/// - `up`/`down`/`left`/`right`: 8-way control disc on Player 1
 ///
 /// On Intellivision hardware, keypad keys share the 8-bit switch matrix with the disc and side
 /// buttons, so pressing a keypad key suppresses simultaneous disc/action lines to keep the port
-/// code valid.
+/// code valid. Leaving Player 2 idle prevents cartridges that scan both controllers (such as Pole
+/// Position's track menu) from seeing duplicate presses on the same frame.
 fn held(buttons: Buttons) -> Input {
     let Buttons { start, yes, no, right, left, up, down } = buttons;
     let mut keypad = 0u16;
@@ -112,7 +113,7 @@ fn held(buttons: Buttons) -> Input {
         (Disc::from_dpad(up, down, left, right), yes)
     };
     let ctrl = Controller { disc, action_top, action_left: false, action_right: false, keypad };
-    Input { left: ctrl, right: ctrl }
+    Input { left: ctrl, right: Controller::default() }
 }
 
 impl Machine for Console {

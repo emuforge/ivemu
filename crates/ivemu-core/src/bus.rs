@@ -135,6 +135,18 @@ impl Bus {
         }
     }
 
+    /// Parses the live active cartridge header pointed to by `$02F0` (`hdr_base + $14`), so
+    /// cartridges that switch `$02F0` between multiple headers at runtime (such as Thunder Castle)
+    /// immediately see the new MOB pool, process table, background bitmap pool, and MOB GRAM slots.
+    fn live_exec_header(&self) -> exec::CartHeader {
+        let hdr_base = self.exec_header_base();
+        if self.cartridge.is_mapped(hdr_base) {
+            exec::parse_header_at(|a| self.peek(a), hdr_base)
+        } else {
+            self.exec_state.header
+        }
+    }
+
     /// `Watched::use_ours`), parsing the active cartridge header so built-in EXEC traps see the
     /// same header and RNG state as the running console.
     pub fn install_builtin_exec(&mut self) {
@@ -2127,10 +2139,11 @@ impl Bus {
                 Some(80)
             }
             // $1F35: Runtime EXEC GRAM card-builder (`JSRD R4, $1F35`) with `$5008`-format table
-            // pointer in `R5`, reading bitmaps from `$5006` (`bg_pic_base`), returning via `JR R4`.
-            // Boundary-verified against Treasure of Tarmin, Body Slam!, and Championship Tennis.
+            // pointer in `R5`, reading bitmaps from the active header's `$5006` (`bg_pic_base`,
+            // resolved live from `$02F0 - $14`), returning via `JR R4`. Boundary-verified against
+            // Treasure of Tarmin, Body Slam!, Championship Tennis, and Thunder Castle.
             0x1F35 => {
-                let bg_base = self.exec_state.header.bg_pic_base;
+                let bg_base = self.live_exec_header().bg_pic_base;
                 let tbl = cpu.r[5];
                 if bg_base >= 0x4800
                     && tbl >= 0x4800
@@ -2348,6 +2361,7 @@ impl Bus {
         let start = self.exec_state.header.program_start;
         if start >= 0x4800 && self.cartridge.is_mapped(start) {
             self.exec_state.phase = ExecPhase::RunningGame;
+            self.exec_state.frame_count = 0;
             self.exec_state.active_display = true;
             for cell in &mut self.system_ram[..240] {
                 *cell = 0;
@@ -2432,16 +2446,14 @@ impl Bus {
     }
 
     /// Applies cartridge header STIC defaults: border color (`$5013`), border extension (`$500D`),
-    /// display mode (`$500E`: `0` = Color Stack, non-zero = Foreground/Background), and Color Stack
-    /// entries (`$500F`–`$5012`).
+    /// Color Stack entries (`$500F` to `$5012`), and Color Stack display mode (`read($0021)`).
+    /// Header `$500E` Foreground/Background selection is deferred to the first `RunningGame` VBlank
+    /// handled by EXEC's own ISR (`$1026`/`$1126`), so cartridges that install a custom VBlank ISR
+    /// and never use EXEC display management (such as Pitfall! and River Raid) stay in Color Stack.
     fn apply_header_stic_defaults(&mut self, hdr: exec::CartHeader) {
         self.stic.write(0x2C, u16::from(hdr.border_color & 0x0F), true);
         self.stic.write(0x32, hdr.border_ctrl & 0x0003, true);
-        if hdr.display_mode != 0 {
-            self.stic.write(0x21, 0, true);
-        } else {
-            let _ = self.stic.read(0x21, true);
-        }
+        let _ = self.stic.read(0x21, true);
         for (i, &c) in hdr.color_stack.iter().enumerate() {
             self.stic.write(0x28 + i as u16, u16::from(c), true);
         }
@@ -2583,6 +2595,12 @@ impl Bus {
         if self.exec_state.active_display {
             self.stic.write(0x20, 0, true);
         }
+        if self.exec_state.phase == ExecPhase::RunningGame
+            && self.exec_state.frame_count == 1
+            && self.live_exec_header().display_mode != 0
+        {
+            self.stic.write(0x21, 0, true);
+        }
 
         match self.exec_state.phase {
             ExecPhase::TitleScreen => {
@@ -2634,7 +2652,7 @@ impl Bus {
     /// Loads the cartridge's `$5002` periodic process table into `scratch_ram[$0125..=$0134]` and
     /// `exec_state.procs`, returning `(end_scratch_addr, end_table_addr)`.
     fn load_exec_proc_table(&mut self) -> (u16, u16) {
-        let proc_table = self.exec_state.header.process_table;
+        let proc_table = self.live_exec_header().process_table;
         let mut entries = [(0u16, 0u16, 0u16); 8];
         let mut count = 0usize;
         let mut ptr = proc_table;
@@ -2660,16 +2678,7 @@ impl Bus {
 
     /// Maps a `$5002` process-table entry pointer `r1` to its slot index `0..8`.
     fn proc_slot_for(&self, r1: u16) -> Option<usize> {
-        let mut base = self.exec_state.header.process_table;
-        if base < 0x4800 {
-            let hdr = self.exec_header_base();
-            if self.cartridge.is_mapped(hdr) {
-                base = exec::read_bidecle(
-                    |a| self.cartridge.read(a).unwrap_or(0),
-                    hdr.wrapping_add(2),
-                );
-            }
-        }
+        let base = self.live_exec_header().process_table;
         if base < 0x4800 || r1 < base {
             return None;
         }
@@ -2866,7 +2875,8 @@ impl Bus {
     /// Syncs EXEC MOBs `start..end` into STIC registers. When `via_bus` is `true` (`$1154`),
     /// writes through the bus (including clearing STIC collision registers `$0018..$001F`).
     fn sync_exec_mob_range(&mut self, start: usize, end: usize, via_bus: bool) {
-        let mob_base = self.exec_state.header.mob_pic_base;
+        let live_hdr = self.live_exec_header();
+        let mob_base = live_hdr.mob_pic_base;
         let has_mob_pics = mob_base >= 0x4800 && self.cartridge.is_mapped(mob_base);
 
         for m in start..end.min(8) {
@@ -2988,7 +2998,7 @@ impl Bus {
                     // (`card * 8`, e.g., `1F0..180` in BurgerTime, `190..1F0` with shared slot
                     // `1C0` in Frogger, `0F0..080` in Astrosmash, single-res `1E8`/`1E0` in
                     // Night Stalker).
-                    let card = self.exec_state.header.mob_gram_card(m);
+                    let card = live_hdr.mob_gram_card(m);
                     let copy_bytes = if is_double_res { 16usize } else { 8usize };
                     if x != 0 && self.cartridge.is_mapped(src) {
                         for i in 0..copy_bytes {
