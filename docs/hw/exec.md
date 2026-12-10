@@ -1,86 +1,236 @@
-# Built-in EXEC replacement
+# Built-in EXEC and GROM replacements
 
-The Intellivision Executive ROM (`$1000` to `$1FFF`, 4096 x 10-bit words) initializes the console,
-provides the `$1004` hardware interrupt wrapper, parses cartridge headers, displays a title screen,
-and offers a library of utility, object-motion, process-scheduling, and sound subroutines. Because
-Mattel's EXEC is proprietary, ivemu ships a clean-room open-source replacement in
-`crates/ivemu-core/src/exec.rs`, `exec_sound.rs`, and `bus.rs`.
+An Intellivision console ships with two proprietary system ROMs:
 
-## Architecture
+- **EXEC (Executive ROM, `$1000` to `$1FFF`, 4096 x 10-bit words):** initializes the hardware at
+  reset, provides the `$1004` VBlank interrupt wrapper, parses cartridge headers, renders a title
+  screen, and acts as a resident 20 Hz / 60 Hz game engine (process scheduler, 8-object MOB motion
+  and collision manager, GRAM tile builder, hand-controller debouncer, math/string/number helpers,
+  and a PSG music and sound-effect sequencer).
+- **GROM (Graphics ROM, `$3000` to `$37FF`, 256 x 8-byte cards):** provides the 96-character ASCII
+  font (cards `0` to `95`) and 160 upper geometric, line, slope, corner, and sprite graphic cards
+  (cards `96` to `255`) shared by the STIC and the EXEC's `$5008` GRAM builder.
 
-- **Native CP1610 ISR wrapper (`$1004` to `$101D`):** real CP1610 machine code in the built-in EXEC
-  ROM saves `R0` to `R5` and status flags onto `R6`, loads `R5 = $1014`, and jumps indirectly
-  through the bidecle ISR vector at `$0100/$0101`. `$1014` to `$101D` restores flags and `R5` to
-  `R0`, runs `EIS`, and returns via `PULR R7`.
-- **Trapped EXEC entry points:** when our built-in EXEC is active (`builtin_exec = true`), defined
-  EXEC addresses are handled in Rust before stepping the CPU; internal trampolines (`$1FE0` to
-  `$1FF0`), synchronous callback return (`$1FF2`: `PULR R7`), and native register-restore epilogues
-  (`$1FF4` to `$1FFF`: `PULR R4..R1; PULR R7`) live at `$1FE0` to `$1FFF` so they never collide with
-  EXEC subroutine entries.
-- **Main-context dispatch:** title exit (`$1FE8`) and `$5002` / `$035D` callback dispatch (`$1FEC`)
-  run in main context rather than rewriting ISR stack frames, so cartridges with custom VBlank ISRs
-  calling `$1126` or `$1127` never corrupt their return stacks.
+Because Mattel's EXEC and GROM are proprietary, ivemu ships its own open-source replacements in
+`crates/ivemu-core/src/exec.rs`, `exec_sound.rs`, `bus.rs`, and `grom.rs`. No proprietary BIOS dump
+is needed to play games.
+
+## How the EXEC replacement is structured
+
+Our EXEC replacement combines a small amount of native CP1610 machine code with trapped Rust
+handlers so cartridges see the exact CPU stack, interrupt, and RAM conventions they expect:
+
+- **Native CP1610 ISR wrapper (`$1004` to `$101D`):** real CP1610 instructions in the built-in EXEC
+  ROM handle hardware VBlank interrupts. At `$1004`, the wrapper saves `R0` to `R5` and the status
+  word (`GSWD`) onto stack pointer `R6`, loads `R5 = $1014`, and jumps indirectly through the
+  bidecle ISR vector at `$0100/$0101`. When the ISR returns to `$1014`, native code pops `R5`
+  through `R0` and restores flags (`RSWD`), executes `EIS`, and returns via `PULR R7`. Cartridges
+  that install a custom ISR at `$0100/$0101` (such as BurgerTime, Frogger, or Centipede) run on the
+  exact same interrupt frame as hardware.
+- **Trapped EXEC entry points:** when `builtin_exec` is active (always true in standard builds),
+  recognized EXEC entry addresses (`$1000` to `$1FFF`) are intercepted before stepping the CP1610
+  and handled in Rust. Internal trampolines live at `$1FE0` to `$1FFF` so they never collide with
+  documented EXEC entry points:
+  - `$1FE0`: post-title hook return target (`$500C` bit 7).
+  - `$1FE8` to `$1FEA`: title-screen idle loop (`EIS; B $1FE8`).
+  - `$1FEC` to `$1FEE`: EXEC game-engine main dispatch loop (`EIS; B $1FEC`).
+  - `$1FF0`: callback return point (drains queued input, object, and process callbacks before
+    returning to `$1FEC`).
+  - `$1FF2`: native `PULR R7` trampoline used by synchronous `$14F1` / `$152F` hand-controller
+    callbacks so nested game loops resume at their original `R5` return address.
+  - `$1FF4` to `$1FFF`: native CP1610 register-restore epilogues (`PULR R4..R1; PULR R7` and
+    `PULR R4..R0; PULR R7`) pushed by `$17C1` and `$17C0`.
+- **Main-context callback dispatch:** title exit (`$1FE8`) and periodic process, object, and
+  `$035D` input callbacks (`$1FEC`) run in main context rather than rewriting ISR stack frames.
+  Custom VBlank ISRs that chain to `$1126` (`JR R5`) or tail-jump to `$1127`/`$114E`/`$1150`
+  (`PULR R7`) therefore keep their return stacks intact.
 
 ## Scratchpad and System RAM layout
 
-State is kept directly in Intellivision Scratchpad (`$0100` to `$01EF`) and System RAM (`$02F0` to
-`$035F`) so cartridges and EXEC routines observe the same memory layout:
+Built-in EXEC state lives directly in Intellivision Scratchpad RAM (`$0100` to `$01EF`, 8-bit) and
+System RAM (`$02F0` to `$035F`, 16-bit) so cartridges that read or poke EXEC variables directly
+observe the expected addresses:
 
-- `$0100/$0101`: VBlank ISR bidecle vector
-- `$0102`: EXEC 20 Hz sub-frame divider / flags
-- `$011A`: active/collision MOB bitmask (`$16CF` sets bit, `$16D5` clears bit)
-- `$011D`: inactivity / debounce counter (decremented by `$14F1`)
-- `$011F/$0120`, `$0123/$0124`: debounced and pending hand-controller state shadows
-- `$0125` to `$0134`: 8 periodic `$5002` process slots `[countdown, status]` (`$80` = disabled)
-- `$013B` to `$0142`: per-MOB homing speed (`$19A8`/`$19AD`)
-- `$0143/$0144`: slot-0 one-shot timer callback / resume PC (`$1A5E`/`$1A61`/`$1A62`)
-- `$0145`: SFX active flag; `$0146`: sound priority (`0` = idle); `$0148`: startup / note countdown;
-  `$0149`: sound mode (`0` = idle, `$02`/`$06`/`$08`/`$0A` = music, `$0C` = SFX); `$014A`: SFX wait
-  countdown; `$014B` to `$0154`: tone sweep / vibrato / noise sweep deltas; `$0159`: caller `R0`
-  parameter
-- `$031D` to `$035C`: 8 x 8-word EXEC MOB records (`+0` attributes, `+1` descriptor ptr, `+2` X 8.8,
-  `+3` Y 8.8, `+4` packed velocity `(vx_i8 << 8) | vy_i8`, `+6` homing step count, `+7` homing
-  target)
-- `$035D`: hand-controller callback table pointer `[disc, keypad, action]`
-- `$035E`: 16-bit EXEC RNG state
-- `$035F`: 16-bit active sound/music script pointer
+| Address | Size | Role |
+|---|---|---|
+| `$0100` to `$0101` | 2 bytes | VBlank ISR bidecle vector (defaults to `$1026`) |
+| `$0102` | 1 byte | EXEC 20 Hz sub-frame divider (initialized to `3`) |
+| `$011A` | 1 byte | Active/collision MOB bitmask (`$16CF` sets bit `R0 & 7`, `$16D5` clears it) |
+| `$011D` | 1 byte | Inactivity / debounce counter (decremented by `$14F1`) |
+| `$011F` to `$0120` | 2 bytes | Debounced left/right hand-controller state (`$40` when idle) |
+| `$0123` to `$0124` | 2 bytes | Pending inverted left/right hand-controller state (`!port_byte`) |
+| `$0125` to `$0134` | 16 bytes | 8 `$5002` process slots: `[count_lo, status_and_count_hi]` (bit 7 = suspended) |
+| `$013B` to `$0142` | 8 bytes | Per-MOB homing speed (`$19A8` / `$19AD`) |
+| `$0143` to `$0144` | 2 bytes | Slot-0 one-shot timer callback / `$1A61`/`$1A62` resume PC |
+| `$0145` | 1 byte | SFX active flag |
+| `$0146` | 1 byte | Current sound priority (`0` = idle) |
+| `$0147` | 1 byte | Music tempo multiplier (`0` treated as `1`) |
+| `$0148` | 1 byte | Music/SFX startup or active note countdown |
+| `$0149` | 1 byte | Sound mode (`0` = idle, `$02`/`$04`/`$06`/`$08`/`$0A` = music, `$0C` = SFX) |
+| `$014A` | 1 byte | SFX bytecode wait countdown |
+| `$014B` to `$0154` | 10 bytes | Tone sweep, vibrato, and noise sweep delta state (`$0151` = noise sweep) |
+| `$0159` | 1 byte | Caller `R0` parameter passed into `$1607`/`$160A`/`$1EB4`/`$1EC4`/`$1ED5` |
+| `$02F0` | 1 word | Active cartridge header base address (`$5000`; re-bootable via `$1041`) |
+| `$02F1` to `$031C` | 44 words | CP1610 call stack (`R6` starts at `$02F1`, post-increment on push) |
+| `$031D` to `$035C` | 64 words | 8 x 8-word EXEC MOB records (`+0` attr, `+1` desc ptr, `+2` X 8.8, `+3` Y 8.8, `+4` velocity, `+5` anim/flags, `+6` step/timer count, `+7` homing target) |
+| `$035D` | 1 word | Hand-controller dispatch table pointer (`[disc, keypad, action]` bidecles) |
+| `$035E` | 1 word | 16-bit EXEC pseudo-random generator state |
+| `$035F` | 1 word | 16-bit active sound or music script pointer |
 
-## Boot lifecycle, `$5008` GRAM builder, and MOB attributes
+## Subsystem walkthroughs
 
-1. Clears scratchpad RAM, system RAM, and GRAM; initializes `$02F0 = $5000`, `R6 = $02F1`, and
-   installs the default EXEC VBlank ISR (`$1026`) at `$0100/$0101`.
-2. Checks early direct-boot hooks at `$4800` and `$7000` (the latter requiring `DIS` = `$0003`
-   followed by a non-`$0003` opcode).
-3. Parses the `$5000` to `$5013` cartridge header (also re-entrant via `$1041` using `$02F0`),
-   applying `$500D` border extension (`$0032`), `$500E` display mode (`0` = Color Stack, non-zero =
-   FG/BG), `$500F` to `$5012` Color Stack entries, and `$5013` border color (`$002C`).
-4. If `$500C` bit 7 is set, enters the code after the NUL-terminated title string with
-   `POST_TITLE_HOOK_RETURN` (`$1FE0`) in `R5` and on the stack: returning to `$1FE0` enters our
-   clean built-in title screen (preserving custom BACKTAB artwork), while returning to `$1FE1` to
-   `$1FE6` (e.g. `ADDI #3, R5; JR R5`) skips the title screen and launches `$5004` (`MAIN`).
-5. Entering `RunningGame` executes the `$5008` GRAM card-builder table (also callable at runtime via
-   `$1F35`), decoding 1-word and 2-word (`cmd & 1`) entries: 6-bit card index `(cmd >> 1) & 0x3F`,
-   bitwise invert (`cmd & 0x0080`), Y-flip (`0x0100`), X-flip (`0x0200`), repeat count
-   `1 + ((ext >> 7) & 7)`, 90-degree clockwise rotation (`ext & 0x0008`), GROM banks 0 to 3
-   (`ext & 0x0010`, bank `(ext >> 5) & 3`), already-built GRAM (`ext & 0x0040`), and cartridge
-   `$5006` bitmap pool (`bg_pic_base`).
-6. During VBlank (`$1026` / `$1126` / `$1127` / `$114E` / `$1150` / `$1154`), EXEC maps each active
-   MOB record `$031D + m*8` onto fixed double-resolution GRAM card `62 - m*2` (`62, 60, ..., 48`)
-   and translates EXEC `[base+0]` attribute bits into STIC registers: bit 13 (`XSIZE`), bit 12
-   (`VIS`), bit 11 (`INTR`), bit 10 (`YFLIP`), bit 9 (`XFLIP`), bit 8 (`YSIZE4`), bit 7 (`YSIZE2`),
-   bit 6 (`YRES`), bit 4 (`FG[3]`), and bits 2..0 (`FG[2:0]`). On each 20 Hz tick, EXEC steps
-   15-bit `$5002` process countdowns in `$0125` to `$0134` (reloading both low period and word 3
-   status on expiry so `word 3` bit 7 entries auto-suspend as one-shots), decrements object
-   `[base+6]` step/timer countdowns (invoking any ROM descriptor completion callback at `desc + 2`),
-   and dispatches STIC hardware collision latches (`$0018` to `$001F`) against descriptor rule
-   tables at `desc + 6`.
+### 1. Boot sequence and cartridge header parsing
 
-## Implemented EXEC routines
+1. At reset (`$1000`), EXEC clears Scratchpad RAM, System RAM, and GRAM, resets the STIC, silences
+   the PSG (`R8 = $3F`), sets `$02F0 = $5000`, `R6 = $02F1`, `$0100/$0101 = $1026`, and `$0102 = 3`.
+2. EXEC checks early direct-boot hooks:
+   - If `$4800` is mapped and neither `$0000` nor `$FFFF`, it calls `$4800` directly.
+   - If `$7000` is mapped and either `$5000` is unmapped or `$7000` starts with a single `DIS`
+     (`$0003`) followed by a non-`$0003` opcode (the Atarisoft and ECS-style direct-boot signature),
+     it enters `$7000` directly.
+3. Otherwise it parses the `$5000` to `$5013` cartridge header (also callable at runtime via `$1041`
+   using the header address in `$02F0`):
+   - `$5000/$5001`: MOB picture base (`mob_pic_base`)
+   - `$5002/$5003`: periodic process table pointer (`process_table`)
+   - `$5004/$5005`: program start address (`MAIN`)
+   - `$5006/$5007`: background bitmap pool (`bg_pic_base`)
+   - `$5008/$5009`: GRAM card-builder table (`gram_pic_base`)
+   - `$500A/$500B`: copyright year byte + NUL-terminated title string (`title_ptr`)
+   - `$500C`: header flags (bit 7 = run post-title hook immediately after the title NUL)
+   - `$500D`: STIC border extension (`$0032`), `$500E`: display mode (`0` = Color Stack, non-zero =
+     FG/BG), `$500F` to `$5012`: initial Color Stack (`$0028` to `$002B`), `$5013`: border color
+     (`$002C`).
+4. If `$500C` bit 7 is set, EXEC calls the code right after the title NUL with `R5 = $1FE0` and
+   `$1FE0` pushed on the stack. Returning to `$1FE0` displays ivemu's built-in title screen (which
+   carries no console-maker branding, and preserves BACKTAB if the hook already drew custom title
+   art). Returning to `$1FE1` to `$1FE6` (such as `ADDI #3, R5; JR R5`) skips the title screen and
+   launches `$5004` (`MAIN`) directly.
+5. On entering `RunningGame`, EXEC loads the `$5002` process table, executes the `$5008` GRAM
+   card-builder table, enables STIC display (`$0020`), and enters `$5004` (`MAIN`) with `R5 = $1FEC`.
+
+### 2. `$5008` and `$1F35` GRAM card-builder bytecode
+
+Many Mattel and licensed cartridges populate GRAM through a compressed descriptor table pointed to
+by `$5008` (executed automatically on game start) or called at runtime via `JSRD R4, $1F35`.
+
+- Word 0 holds the total card count `N` (`0..=64`) to write into `GRAM[0..N]`.
+- Each subsequent entry is either 1 word (`cmd & 1 == 0`) or 2 words (`cmd & 1 == 1`, followed by
+  `ext`):
+  - `idx = (cmd >> 1) & 0x3F`: 6-bit card index in the selected source bank.
+  - `invert = (cmd & 0x0080) != 0`: bitwise NOT (`^ 0xFF`) of all 8 rows.
+  - `yflip = (cmd & 0x0100) != 0`: vertical row reversal.
+  - `xflip = (cmd & 0x0200) != 0`: horizontal bit reversal.
+  - When `cmd & 1 != 0`, `ext` supplies:
+    - `count = 1 + ((ext >> 7) & 7)`: consecutive source cards to transform and emit.
+    - `rot90 = (ext & 0x0008) != 0`: 90-degree clockwise 8x8 bit-matrix rotation.
+    - Source selection: `ext & 0x0010` reads from GROM bank `(ext >> 5) & 3` (cards `0..64`,
+      `64..128`, `128..192`, `192..256`); `ext & 0x0040` reads from already-built GRAM; otherwise
+      reads from the cartridge's `$5006` bitmap pool (`bg_pic_base`).
+
+### 3. Live 15-bit `$5002` process scheduler
+
+Each entry in the `$5002` process table (up to 8 entries, terminated by a `$0000` address bidecle)
+has 4 words: `[addr_lo, addr_hi, period_lo, init_status]`.
+
+- On boot (`load_exec_proc_table` or `$17FE`), EXEC copies `period_lo` to `$0125 + k*2` and
+  `init_status` to `$0126 + k*2`.
+- Bit 7 (`$80`) of `$0126 + k*2` marks the slot suspended (`$1838` sets it, `$1844` clears it,
+  `$1831` sets a new countdown and clears bit 7). Bits 6..0 of `$0126 + k*2` form the high 7 bits
+  of a **15-bit little-endian 20 Hz countdown** together with `$0125 + k*2` (supporting multi-second
+  timers such as Frog Bog's 30-second `$0258` process).
+- On each 20 Hz tick (`sub_tick == 0`, every 3rd VBlank), active slots decrement their 15-bit
+  counter. When a counter reaches `0`, EXEC reloads **both** `$0125 + k*2` (`period_lo`) **and**
+  `$0126 + k*2` (`init_status`) from the ROM table and queues the callback for main-context
+  execution at `$1FEC`.
+- Because `init_status` is reloaded on expiry, entries defined with `word 3 = $80` (such as
+  BurgerTime's `$52FC` level-start delay) automatically re-suspend after firing once, acting as
+  hardware one-shots whenever resumed by `$1844`.
+- Slot 0 additionally supports `$1A5E` (one-shot callback in `$0143/$0144`) and `$1A61`/`$1A62`
+  blocking sleeps.
+
+### 4. EXEC 8-word object engine (`$031D` to `$035C`)
+
+During VBlank, `exec_default_isr` (and `$1154` / `$11FA` / `$17D5`) synchronizes the 8 EXEC object
+records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
+
+- **Fixed double-res GRAM slots:** EXEC assigns double-resolution GRAM pair `62 - m*2` (`62, 60,
+  ..., 48`) to MOB `m`, copying 16 rows from `$5000` (`mob_pic_base`) indexed by the object's ROM
+  descriptor (`desc + 4` frame count, `desc + 5` starting picture index).
+- **Attribute bit translation (`[base + 0]`):** verified bit-for-bit across Popeye, AD&D, Armor
+  Battle, BurgerTime, and Lock 'N' Chase:
+  - bit 14 (`$4000`) -> STIC A `PRIO` (`$2000`)
+  - bit 13 (`$2000`) -> STIC X `XSIZE` (`$0400`)
+  - bit 12 (`$1000`) -> STIC X `VIS` (`$0200`)
+  - bit 11 (`$0800`) -> STIC X `INTR` (`$0100`)
+  - bit 10 (`$0400`) -> STIC Y `YFLIP` (`$0800`)
+  - bit 9 (`$0200`) -> STIC Y `XFLIP` (`$0400`)
+  - bit 8 (`$0100`) -> STIC Y `YSIZE4` (`$0200`)
+  - bit 7 (`$0080`) -> STIC Y `YSIZE2` (`$0100`)
+  - bit 6 (`$0040`) -> STIC Y `YRES` (`$0080`)
+  - bit 4 (`$0010`) -> STIC A `FG[3]` (`$1000`), bits 2..0 -> STIC A `FG[2:0]`.
+- **Homing velocity and `[base + 6]` completion callbacks:** on each 20 Hz tick, active objects step
+  their 8.8 `(X, Y)` positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`) and
+  decrement `[base + 6]` whenever non-zero (for both moving homing objects and stationary timed
+  objects such as BurgerTime's pepper cloud or death animation). When `[base + 6]` reaches `0`,
+  homing objects halt and snap to `[base + 7]`, and EXEC queues any ROM descriptor completion
+  callback at `desc + 2` with `R0 = m` and `R1 = $031D + m*8`.
+- **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
+  animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
+  the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.
+- **Hardware collision dispatch (`desc + 6`):** on VBlank, EXEC inspects each active interacting
+  object's STIC collision latch (`$0018 + m`) against the descriptor's collision rule table at
+  `desc + 6` (word count followed by `(w_lo, w_hi)` pairs encoding `target_bit = (((w_lo >> 8) & 3)
+  << 1) | ((w_hi >> 8) & 3)` and callback `(w_lo & $FF) | ((w_hi & $FF) << 8)`), queues matching
+  callbacks with `(R0 = m, R1 = obj_m, R2 = obj_target, R3 = target_bit)`, and clears the latch.
+
+### 5. EXEC music and sound-effect engine (`exec_sound.rs`)
+
+EXEC drives the AY-3-8914 PSG at 60 Hz (`$1AAD` / `$1ABD` / VBlank ISR) in two modes:
+
+- **12-TET Music Sequencer (`$1B27` mode `$02`, `$1B5D` mode `$06`, `$1B95` mode `$0A`):**
+  - Reads 10-bit words from `[$035F]` encoding a 6-bit note index (`0..=63`) and 4-bit duration code
+    (`dur * 2 * tempo`, where `$0147` holds the tempo multiplier, `0` treated as `1`).
+  - Supports rests (`note == 0` silences channels for the full duration), `0x3F` extended-duration
+    prefix words (`(ext_dur * 16 + next_dur) * 2 * tempo`), staccato inter-note silent gaps
+    (2 frames for standard notes, leaving `$0149 = $02` during the gap), mode-`$02` 3-channel
+    unison, and mode-`$0A` hardware single-shot decay envelopes (`R10 = $00`, period `R4/R5 = $0C00`
+    on PSG channels A and B).
+  - `$1AF4` exposes the same note-word decoder to cartridge custom sequencers (returning 12-bit PSG
+    period in `R0` and scaled duration in `R2`).
+- **Mode-`$0C` SFX Bytecode Interpreter (`$1BBB`, `$1BBE`, `$1BBF`):**
+  - Executes compact 1-word and 2-word sound commands at 60 Hz with priority arbitration in `$0146`
+    and wait countdowns in `$014A`:
+    - `0x0`/`0x4`/`0x8`/`0xC` low-nibble opcodes: tone periods (`ch = 0..2`), noise period, 16-bit
+      hardware envelope period (`0xC`), and channel/mixer writes.
+    - `0x1`: tone sweep / vibrato delta updates (`$014B` to `$0150`).
+    - `0x3`: 2-word command skipped cleanly without corrupting stream alignment.
+    - `0x5`: channel volume (`ch = 0..2`, or `ch = 3` setting all three channels simultaneously).
+    - `0x7`: mixer / envelope enable (`0x37` enables envelope bit 4 on channels and writes `R10`).
+    - `0x9`/`0xB`: wait ticks (`$014A`) and delay commands.
+    - `0xD`/`0xF`: 2-word noise sweep delta (`0x0F`, updating `$0151`), `0x4F`/`0x8F` timed waits,
+      and `0xCF`/`0x2CF` end-of-script (with `0x2CF` silencing PSG channels on exit).
+  - Built-in presets (`$1607`/`$160A` click, `$1EB4` buzz, `$1EBD`/`$1EC4` 3-chord chime, `$1ED5`
+    beep, `$1F1B`/`$1F1D` 3-channel warble ring) run through the exact same interpreter, and `$1A83`
+    silences PSG registers `$01F0` to `$01FD` without clearing `$0146`/`$0149`/`$014A`.
+
+### 6. Built-in 256-card GROM (`grom.rs`)
+
+Our built-in GROM (`$3000` to `$37FF`, 2048 bytes) is authored entirely in Rust source:
+
+- **Cards `0` to `95`:** an original 8x8 bitmap font covering ASCII `$20` (`' '`) through `$7F`
+  (with solid block card `95`).
+- **Cards `96` to `255`:** geometric lines, corners, boxes, slopes, half-blocks, borders, and
+  standard tile shapes drawn from scratch according to documented STIC/GROM tile roles and checked
+  against how cartridges tile BACKTAB rows and columns (such as Beamrider's hangar wall slopes in
+  cards `108` to `115`, diagonal/half-block connectors in `164`, `188` to `195`, `200` to `203`,
+  and `206` to `208`). No pixel data is ever copied from Mattel's GROM.
+
+## Implemented EXEC entry points
 
 All contracts below were verified by boundary comparison (`ivemu-dev compare` and `fw-sweep` with
 `forge-firmware`) against a dump of the developer's own 8 KB base Intellivision Executive ROM
 (`SHA-1 5a65b922b562cb1f57dab51b73151283f0e20c7a`), watching only registers, RAM, and STIC/PSG I/O
-at entry and return without reading or copying any ROM bytes.
+at entry and return without reading, disassembling, or copying any ROM bytes.
 
 | Address | Behavior |
 |---|---|
@@ -91,7 +241,6 @@ at entry and return without reading or copying any ROM bytes.
 | `$1154` | Copy active EXEC MOB records to STIC `$0000` to `$001F` (`R1=2` -> 0..3, `R1=1` -> 4..7) and clear collision latches |
 | `$11FA`, `$17D5` | Per-frame EXEC MOB/STIC sync called from custom game loops |
 | `$141C` | Activate/recompute EXEC object `R0 & 7` (marks `[base+5]` bit 15 when non-zero) |
-| `$1937` | EXEC keypad callback helper (`JR R5`) |
 | `$1477` | Scaled velocity step: `delta = (R0 as i16) >> 5; R1 += delta; R0 = delta` |
 | `$14F1`, `$152F` | Hand-controller scanner, `$011F/$0120` debounce, and synchronous `$035D` callback dispatch (returning via `$1FF2` `PULR R7`) |
 | `$1607`, `$160A` | Built-in short click/tick sound effect (`$160E`, priority `$80`, envelope-decayed) |
@@ -114,13 +263,14 @@ at entry and return without reading or copying any ROM bytes.
 | `$1867`, `$186C`, `$1871`, `$187B` | Print NUL-terminated ASCII string from `R1` or inline `R5` to BACKTAB `R4` preserving all FG/BG attribute bits |
 | `$189E`, `$189F`, `$18AD`, `$18C5`, `$18C6` | Print unsigned decimal `R0` in `R1` digits at BACKTAB `R4` (left/right, zero/space padded, preserving `R4`) |
 | `$18FF`, `$1910` | Keypad digit entry with BACKTAB echo |
+| `$1937` | EXEC keypad callback helper (`JR R5`) |
 | `$198D`, `$1992` | Convert between EXEC object index `0..7` (`R0`) and record base `$031D + idx*8` (`R1`) |
 | `$19A1`, `$19A3`, `$19A8`, `$19AD` | Homing velocity calculation (`isqrt` + signed half-divisor rounded division), step countdown `[+6]`, target `[+7]`, speed `$013B+idx` |
 | `$1A2F` | 16-direction compass angle from signed `(R0, R1)` using `1/4` and `3/4` slope thresholds (`(0, 0) -> 1`) |
 | `$1A5E`, `$1A61`, `$1A62` | Slot-0 one-shot timer (`$1A5E`) and blocking EXEC sleep (`$1A61` inline / `$1A62` `R0`) via `$0143/$0144` |
 | `$1A76` | Set sound priority `$0146 = R3 & $FF`, returning via `JR R4` |
 | `$1A83` | Silence PSG `$01F0` to `$01FD` (mixer `$38`) without clearing `$0146`/`$0149`/`$014A` (`R4 = $01FE`, `R5 = 0`) |
-| `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and sound/music sequencer update (`exec_sound.rs`: `$0147` tempo, rests, extended-duration `0x3F` prefixes, staccato gaps, mode-`$02` 3-channel unison, mode-`$0A` decay envelope, and SFX opcodes `0x0`/`0x1`/`0x3`/`0x4`/`0x5`/`0x7`/`0x8`/`0x9`/`0xB`/`0xC`/`0xD`/`0xF`) |
+| `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and music/SFX sequencer update (`exec_sound.rs`) |
 | `$1AF4` | Read next EXEC music note word from `[$035F]`, advance `$035F`, and return 12-bit PSG period in `R0` and scaled duration in `R2` |
 | `$1B27`, `$1B5D`, `$1B95` | Start EXEC 12-TET music sequence at `R5` (modes `$02`, `$06`, `$0A`, returning via `PULR R7`) |
 | `$1BBB`, `$1BBE`, `$1BBF` | Start EXEC mode-`$0C` SFX bytecode script (priority `$80`, inline `[R5]`, or `R3`, returning via `PULR R7`) |
@@ -130,11 +280,18 @@ at entry and return without reading or copying any ROM bytes.
 | `$1EB4`, `$1EBD`, `$1EC4`, `$1ED5`, `$1F1B`, `$1F1D` | Built-in EXEC SFX routines (low buzz, 3-chord decaying chime, short beep, 3-channel warble ring) |
 | `$1F35` | Runtime `$5008`-format GRAM card-builder (`JSRD R4, $1F35`, returning via `JR R4`) |
 
-## Remaining gaps
+## Sources, boundaries, and remaining gaps
 
-- Multi-digit blocking keypad number entry (`$18FF` -> `$194C` / `$1951` interactive state machine)
-  remains synchronous rather than interrupt-driven.
-- Linked child MOB offset tracking (such as two-color overlaid sprites in Popeye) and automatic
-  EXEC MOB-to-MOB/border collision callback dispatch (`$12AE` / `$170F`) remain to be expanded.
-- Advanced SFX bytecode loop/sweep registers (`$0155` to `$015C`) used by a few late titles (e.g.
-  Hover Force, Royal Dealer) can be refined further.
+- **Sources:** Public Intellivision hardware documentation, cartridge header specifications,
+  observed game call sites, and boundary watching against a developer's own base 8 KB EXEC dump via
+  `forge-firmware` ([How it was made](../how-it-was-made.md), [Attribution](../../ATTRIBUTION.md)).
+  No proprietary ROM was ever disassembled, and no EXEC or GROM bytes are in this repository.
+- **Remaining gaps:**
+  - Multi-digit interrupt-driven keypad entry (`$18FF` -> `$194C` / `$1951`) remains synchronous
+    rather than an interactive state machine.
+  - Linked child MOB offset tracking (such as two-color overlaid sprites driven by a parent object)
+    and specialized collision/boundary helpers (`$12AE` / `$170F`) are still partial.
+  - Advanced SFX bytecode loop/sweep registers (`$0155` to `$015C`) used by a small number of late
+    titles can be refined further.
+  - Upper GROM cards `96` to `255` are original geometric drawings; titles relying on bespoke
+    Mattel pictorial art in upper GROM slots may differ visually from hardware.

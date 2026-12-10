@@ -21,7 +21,8 @@ cargo install --locked --git https://github.com/emuforge/forge forge-docs
 `ivemu-dev` provides headless inspection, verification, and benchmarking:
 
 ```
-cargo run --release -p ivemu-dev -- inspect GAME.int 300
+cargo run --release -p ivemu-dev -- inspect GAME.int --frames 300 --backtab
+cargo run --release -p ivemu-dev -- inspect GAME.int --frames 900 --script "45-51:act,70-76:k1,95-101:enter" --trace-play
 cargo run --release -p ivemu-dev -- reload GAME.int 240
 cargo run --release -p ivemu-dev -- verify GAME.int 120
 cargo run --release -p ivemu-dev -- core GAME.int 3000
