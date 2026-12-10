@@ -157,12 +157,14 @@ pub struct CartHeader {
     pub title_ptr: u16,
     /// `$500C`: Cartridge flags (`bit 7` = run code after title NUL, `bit 6` = Intv II compat).
     pub flags: u16,
-    /// `$500D`: Border color (`0..=15`) / control.
+    /// `$500D`: Border extension control (`$0032`: bit 0 = left, bit 1 = top).
     pub border_ctrl: u16,
-    /// `$500E`: Display mode (`0` = Color Stack, `1` = FG/BG).
+    /// `$500E`: Display mode (`0` = Color Stack, `1` = FG/BG or Color Stack select).
     pub display_mode: u16,
     /// `$500F`–`$5012`: Initial Color Stack values 0..3.
     pub color_stack: [u8; 4],
+    /// `$5013`: Initial border color (`0..=15`, written to STIC `$002C`).
+    pub border_color: u8,
 }
 
 /// Runtime state of our open-source EXEC replacement.
@@ -188,6 +190,12 @@ pub struct ExecState {
     pub active_display: bool,
     /// Pending game callback address to invoke on the next cycle.
     pub pending_callback: Option<u16>,
+    /// Set during VBlank when a key press ends our built-in title screen; consumed in main context
+    /// at `TITLE_IDLE_LOOP` so custom ISRs never interfere with title exit.
+    pub title_exit_ready: bool,
+    /// Pending `$035D` hand-controller callback `(cb_addr, arg_r0, player)` queued by VBlank or
+    /// `$14F1` and dispatched in main context at `EXEC_MAIN_LOOP`.
+    pub pending_input: Option<(u16, u16, u16)>,
     /// Scheduled EXEC timer/process callbacks: `(target_addr, remaining_ticks)`.
     pub timers: [(u16, u16); 8],
     /// Periodic `$5002` cartridge process table entries: `(addr, period, countdown)`.
@@ -213,6 +221,8 @@ impl ExecState {
         self.sub_tick = 0;
         self.active_display = true;
         self.pending_callback = None;
+        self.title_exit_ready = false;
+        self.pending_input = None;
         self.timers = [(0, 0); 8];
         self.procs = [(0, 0, 0); 8];
         self.pending_procs = [0; 8];
@@ -352,6 +362,7 @@ pub fn parse_header_at(mut read: impl FnMut(u16) -> u16, base: u16) -> CartHeade
             (read(base.wrapping_add(0x11)) & 0x0F) as u8,
             (read(base.wrapping_add(0x12)) & 0x0F) as u8,
         ],
+        border_color: (read(base.wrapping_add(0x13)) & 0x0F) as u8,
     }
 }
 
@@ -414,6 +425,7 @@ impl Stateful for ExecState {
         self.header.border_ctrl.state(io);
         self.header.display_mode.state(io);
         self.header.color_stack.state(io);
+        self.header.border_color.state(io);
         self.frame_count.state(io);
         self.title_frames.state(io);
         self.prev_left.state(io);
@@ -427,6 +439,16 @@ impl Stateful for ExecState {
         cb_addr.state(io);
         if io.loading() {
             self.pending_callback = if has_cb { Some(cb_addr) } else { None };
+        }
+        self.title_exit_ready.state(io);
+        let mut has_inp = self.pending_input.is_some();
+        let (mut inp_cb, mut inp_arg, mut inp_pl) = self.pending_input.unwrap_or((0, 0, 0));
+        has_inp.state(io);
+        inp_cb.state(io);
+        inp_arg.state(io);
+        inp_pl.state(io);
+        if io.loading() {
+            self.pending_input = if has_inp { Some((inp_cb, inp_arg, inp_pl)) } else { None };
         }
         for slot in &mut self.timers {
             slot.0.state(io);

@@ -1389,6 +1389,18 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
         }
     }
 
+    println!(
+        "\nFinal STIC mode: real(fg_bg={} border={} ext={} cs={:?}) ours(fg_bg={} border={} ext={} cs={:?})",
+        real.bus.stic.fg_bg_mode,
+        real.bus.stic.regs[0x2C],
+        real.bus.stic.regs[0x32],
+        &real.bus.stic.regs[0x28..0x2C],
+        ours.bus.stic.fg_bg_mode,
+        ours.bus.stic.regs[0x2C],
+        ours.bus.stic.regs[0x32],
+        &ours.bus.stic.regs[0x28..0x2C],
+    );
+
     println!("\nFinal STIC MOBs (real vs ours):");
     for m in 0..8 {
         let rx = real.bus.stic.regs[m];

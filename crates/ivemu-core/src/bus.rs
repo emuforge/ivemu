@@ -329,14 +329,19 @@ impl Bus {
         if !self.builtin_exec {
             return None;
         }
+        // Let the CP1610 acknowledge any pending VBlank interrupt before trapping idle loops or
+        // EXEC entries, just as real hardware checks INTRM before fetching the next opcode.
+        if cpu.flag_i && cpu.interruptible && self.stic.irq_pending {
+            return None;
+        }
         let pc = cpu.pc();
         if !(0x1000..=0x1FFF).contains(&pc) {
             return None;
         }
         match pc {
-            // Native CP1610 ISR wrapper ($1004..$101D), idle loops ($1FE8..$1FEE), and register
-            // restore epilogues ($1FF4..$1FFF) execute directly on the CPU.
-            0x1004..=0x101D | 0x1FE8..=0x1FEA | 0x1FEC..=0x1FEE | 0x1FF4..=0x1FFF => None,
+            // Native CP1610 ISR wrapper ($1004..$101D) and register restore epilogues
+            // ($1FF4..$1FFF) execute directly on the CPU.
+            0x1004..=0x101D | 0x1FF4..=0x1FFF => None,
 
             exec::BOOT_TRAP => {
                 self.exec_boot(cpu);
@@ -365,10 +370,56 @@ impl Bus {
                 self.exec_default_isr(cpu, false);
                 Some(250)
             }
+            exec::TITLE_IDLE_LOOP => {
+                if self.exec_state.title_exit_ready {
+                    self.exec_state.title_exit_ready = false;
+                    self.enter_game_main_direct(cpu);
+                    Some(120)
+                } else {
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(24)
+                }
+            }
+            exec::EXEC_MAIN_LOOP => {
+                if let Some((cb, arg_r0, player)) = self.exec_state.pending_input.take() {
+                    cpu.r[0] = arg_r0;
+                    cpu.r[1] = player;
+                    cpu.r[2] = player;
+                    cpu.r[5] = exec::CALLBACK_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(24)
+                } else if let Some(cb) = self.exec_state.pop_pending_proc() {
+                    cpu.r[0] = 0;
+                    cpu.r[1] = 0;
+                    cpu.r[2] = 0;
+                    cpu.r[5] = exec::CALLBACK_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(24)
+                } else {
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                    Some(24)
+                }
+            }
             exec::CALLBACK_RETURN => {
-                // If another queued EXEC periodic process is waiting, run it immediately before
-                // returning to EXEC_MAIN_LOOP.
-                if let Some(next_cb) = self.exec_state.pop_pending_proc() {
+                // Drain any remaining queued periodic processes or input callbacks before idling.
+                if let Some((cb, arg_r0, player)) = self.exec_state.pending_input.take() {
+                    cpu.r[0] = arg_r0;
+                    cpu.r[1] = player;
+                    cpu.r[2] = player;
+                    cpu.r[5] = exec::CALLBACK_RETURN;
+                    cpu.set_pc(cb);
+                    cpu.flag_i = true;
+                    cpu.interruptible = true;
+                } else if let Some(next_cb) = self.exec_state.pop_pending_proc() {
+                    cpu.r[0] = 0;
+                    cpu.r[1] = 0;
+                    cpu.r[2] = 0;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(next_cb);
                     cpu.flag_i = true;
@@ -409,10 +460,19 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(64)
             }
-            // $141C / $14F1: EXEC object/collision tick helpers (invoked via JSR R5).
-            0x141C | 0x14F1 => {
+            // $141C: EXEC object/collision helper (invoked via JSR R5).
+            0x141C => {
                 exec::return_r5(cpu);
                 Some(48)
+            }
+            // $14F1: EXEC hand-controller scanner & debounce tick called from custom game loops
+            // (decrements `$011D` counter and polls `$035D` controller callbacks). Boundary-verified
+            // against Astrosmash, Armor Battle, and Mission X.
+            0x14F1 => {
+                self.scratch_ram[0x1D] = self.scratch_ram[0x1D].wrapping_sub(1);
+                self.poll_exec_input();
+                exec::return_r5(cpu);
+                Some(96)
             }
             // $1607 / $160A: EXEC utility/display helpers (invoked via JSR R5).
             0x1607 | 0x160A => {
@@ -1318,17 +1378,17 @@ impl Bus {
                 exec::return_r5(cpu);
                 Some(120)
             }
-            // $1DDF: Multiply-accumulate `R2 += R0 * R1`, returning via `PULR R7`. Boundary-verified
-            // against Advanced Dungeons & Dragons (`$5901`).
+            // $1DDF: Multiply-accumulate `R2 += R0 * R1`, popping `R3` from the stack and
+            // returning via `JR R5`. Boundary-verified against Advanced Dungeons & Dragons (`$5901`).
             0x1DDF => {
                 let prod = cpu.r[2].wrapping_add(cpu.r[0].wrapping_mul(cpu.r[1]));
                 cpu.r[1] = 0;
                 cpu.r[2] = prod;
+                cpu.r[6] = cpu.r[6].wrapping_sub(1);
+                cpu.r[3] = self.read(cpu.r[6]);
                 cpu.flag_s = (prod & 0x8000) != 0;
                 cpu.flag_z = prod == 0;
-                cpu.r[6] = cpu.r[6].wrapping_sub(1);
-                cpu.r[7] = self.read(cpu.r[6]);
-                cpu.interruptible = true;
+                exec::return_r5(cpu);
                 Some(120)
             }
             // $1DF8 / $1DFB: Signed 16-bit divide `R1 / R2` -> signed quotient in `R0`, unsigned
@@ -1437,13 +1497,9 @@ impl Bus {
         let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
         self.exec_state.header = hdr;
 
-        // Apply header STIC border and Color Stack defaults. Real EXEC boots in Color Stack mode
-        // (`read($0021)`); games that want Foreground/Background mode write `$0021` themselves.
-        self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
-        let _ = self.stic.read(0x21, true);
-        for (i, &c) in hdr.color_stack.iter().enumerate() {
-            self.stic.write(0x28 + i as u16, u16::from(c), true);
-        }
+        // Apply header STIC border color (`$5013`), border extension (`$500D`), and Color Stack
+        // (`$500F`–`$5012`). Real EXEC boots in Color Stack mode (`read($0021)`).
+        self.apply_header_stic_defaults(hdr);
 
         // If $500C bit 7 is set, call the code immediately following the NUL-terminated title
         // string. Real EXEC has interrupts enabled (I=true) when entering this hook, so games
@@ -1477,11 +1533,7 @@ impl Bus {
                 *cell = 0;
             }
             let hdr = self.exec_state.header;
-            self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
-            let _ = self.stic.read(0x21, true);
-            for (i, &c) in hdr.color_stack.iter().enumerate() {
-                self.stic.write(0x28 + i as u16, u16::from(c), true);
-            }
+            self.apply_header_stic_defaults(hdr);
             self.init_game_exec_tables();
             self.stic.write(0x20, 0, true);
             cpu.r[6] = 0x02F1;
@@ -1560,9 +1612,86 @@ impl Bus {
         }
     }
 
-    /// Default EXEC VBlank ISR (`$1026` / `$1126` / `$1127`), called via `$1004` when the game
-    /// uses EXEC VBlank processing. If `pop_return` is `true` (`$1127`), returns via `PULR R7`
-    /// instead of `JR R5`.
+    /// Applies cartridge header STIC defaults: border color (`$5013`), border extension (`$500D`),
+    /// display mode (`$500E`: `0` = Color Stack, non-zero = Foreground/Background), and Color Stack
+    /// entries (`$500F`–`$5012`).
+    fn apply_header_stic_defaults(&mut self, hdr: exec::CartHeader) {
+        self.stic.write(0x2C, u16::from(hdr.border_color & 0x0F), true);
+        self.stic.write(0x32, hdr.border_ctrl & 0x0003, true);
+        if hdr.display_mode != 0 {
+            self.stic.write(0x21, 0, true);
+        } else {
+            let _ = self.stic.read(0x21, true);
+        }
+        for (i, &c) in hdr.color_stack.iter().enumerate() {
+            self.stic.write(0x28 + i as u16, u16::from(c), true);
+        }
+    }
+
+    /// Scans hand controllers (`$01FF` left, `$01FE` right) and queues any triggered `$035D`
+    /// callback into `exec_state.pending_input` for main-context dispatch at `EXEC_MAIN_LOOP`.
+    fn poll_exec_input(&mut self) {
+        let left = self.input.left.to_port_byte();
+        let right = self.input.right.to_port_byte();
+        let prev_left = self.exec_state.prev_left;
+        let prev_right = self.exec_state.prev_right;
+        self.exec_state.prev_left = left;
+        self.exec_state.prev_right = right;
+
+        if self.exec_state.pending_input.is_some() {
+            return;
+        }
+        let table = self.system_ram[0x015D];
+        if table < 0x4800 || !self.cartridge.is_mapped(table) {
+            return;
+        }
+
+        let left_edge = left != 0xFF && left != prev_left;
+        let right_edge = right != 0xFF && right != prev_right;
+        let release_edge =
+            (left == 0xFF && prev_left != 0xFF) || (right == 0xFF && prev_right != 0xFF);
+        if left_edge || right_edge {
+            let (ctrl, player) =
+                if left_edge { (self.input.left, 0u16) } else { (self.input.right, 1u16) };
+            if let Some(key) = Self::decode_controller_key(ctrl.keypad) {
+                let cb = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                    self.exec_state.pending_input = Some((cb, key, player));
+                }
+            } else if ctrl.action_top || ctrl.action_left || ctrl.action_right {
+                let btn = if ctrl.action_top {
+                    1
+                } else if ctrl.action_left {
+                    2
+                } else {
+                    3
+                };
+                let cb = exec::read_bidecle(|a| self.read(a), table.wrapping_add(4));
+                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                    self.exec_state.pending_input = Some((cb, btn, player));
+                } else {
+                    let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+                    if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                        self.exec_state.pending_input = Some((cb2, 11, player));
+                    }
+                }
+            } else if let Some(dir) = ctrl.disc.exec_dir() {
+                let cb = exec::read_bidecle(|a| self.read(a), table);
+                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                    self.exec_state.pending_input = Some((cb, dir, player));
+                }
+            }
+        } else if release_edge && self.system_ram[..240].iter().all(|&w| w == 0) {
+            let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
+            if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
+                self.exec_state.pending_input = Some((cb2, 11, 0));
+            }
+        }
+    }
+
+    /// Default EXEC VBlank ISR (`$1026` / `$1126` / `$1127` / `$114E` / `$1150`), called via `$1004`
+    /// or from custom game ISRs. If `pop_return` is `true` (`$1127`/`$114E`/`$1150`), returns via
+    /// `PULR R7` instead of `JR R5`.
     fn exec_default_isr(&mut self, cpu: &mut Cp1610, pop_return: bool) {
         self.exec_state.frame_count = self.exec_state.frame_count.wrapping_add(1);
         self.exec_state.sub_tick = (self.exec_state.sub_tick + 1) % 3;
@@ -1572,159 +1701,41 @@ impl Bus {
             self.stic.write(0x20, 0, true);
         }
 
-        let left = self.input.left.to_port_byte();
-        let right = self.input.right.to_port_byte();
-        let prev_left = self.exec_state.prev_left;
-        let prev_right = self.exec_state.prev_right;
-        let any_press =
-            (left != 0xFF && left != prev_left) || (right != 0xFF && right != prev_right);
-        self.exec_state.prev_left = left;
-        self.exec_state.prev_right = right;
-
         match self.exec_state.phase {
             ExecPhase::TitleScreen => {
+                let left = self.input.left.to_port_byte();
+                let right = self.input.right.to_port_byte();
+                let prev_left = self.exec_state.prev_left;
+                let prev_right = self.exec_state.prev_right;
+                let any_press =
+                    (left != 0xFF && left != prev_left) || (right != 0xFF && right != prev_right);
+                self.exec_state.prev_left = left;
+                self.exec_state.prev_right = right;
                 self.exec_state.title_frames += 1;
-                // Advance to cartridge MAIN ($5004) on any button/disc/keypad press (after 10
-                // frames settle) or automatically if program_start is valid and a key is pressed.
                 if any_press && self.exec_state.title_frames >= 10 {
-                    let start = self.exec_state.header.program_start;
-                    if start >= 0x4800 && self.cartridge.is_mapped(start) {
-                        self.exec_state.phase = ExecPhase::RunningGame;
-                        // Clear screen and apply cartridge header display settings.
-                        for cell in &mut self.system_ram[..240] {
-                            *cell = 0;
-                        }
-                        let hdr = self.exec_state.header;
-                        self.stic.write(0x2C, hdr.border_ctrl & 0x0F, true);
-                        let _ = self.stic.read(0x21, true);
-                        for (i, &c) in hdr.color_stack.iter().enumerate() {
-                            self.stic.write(0x28 + i as u16, u16::from(c), true);
-                        }
-                        self.init_game_exec_tables();
-                        // Rewrite the return frame on the R6 stack so $1014 returns into the game's
-                        // MAIN with R5 = EXEC_MAIN_LOOP and EXEC_MAIN_LOOP pushed underneath, so
-                        // whether MAIN ends with `JR R5` or `PULR R7` it enters EXEC_MAIN_LOOP.
-                        // Stack layout at $1026: [sp-8]=PC, [sp-7]=R0, [sp-6]=SW, [sp-5..sp-1]=R1..R5
-                        // When called via `$1127` (`pop_return`), the ISR pushed R5 on top of the 8-word
-                        // `$1004` frame, so the frame starts 1 word lower (`sp - 1`).
-                        let sp = if pop_return { cpu.r[6].wrapping_sub(1) } else { cpu.r[6] };
-                        self.write(sp.wrapping_sub(8), exec::EXEC_MAIN_LOOP);
-                        // Shift saved frame up 1 word (from top down so nothing is clobbered) so
-                        // EXEC_MAIN_LOOP sits beneath MAIN's return.
-                        for offset in 1..=7u16 {
-                            let v = self.read(sp.wrapping_sub(offset));
-                            self.write(sp.wrapping_sub(offset).wrapping_add(1), v);
-                        }
-                        self.write(sp.wrapping_sub(7), start);
-                        // Set saved R5 (now at sp) to EXEC_MAIN_LOOP.
-                        self.write(sp, exec::EXEC_MAIN_LOOP);
-                        cpu.r[6] = sp.wrapping_add(1);
-                    }
+                    self.exec_state.title_exit_ready = true;
                 }
             }
-            ExecPhase::RunningGame => {
-                // Keep EXEC RNG seed ($035E) updated, sync EXEC MOB database ($031D..$035C)
-                // into STIC MOB registers during VBlank, and tick periodic `$5002` processes at
-                // EXEC's 20 Hz rate (every 3rd frame).
+            ExecPhase::RunningGame | ExecPhase::PostTitleHook => {
+                // Keep EXEC RNG seed ($035E) updated, sync EXEC MOB database ($031D..$035C) into
+                // STIC MOB registers during VBlank, tick periodic `$5002` processes at 20 Hz, and
+                // poll `$035D` hand-controller callbacks (dispatched cleanly in main context at
+                // `EXEC_MAIN_LOOP` regardless of custom ISR stack depth).
                 let rng = self.exec_state.next_rng();
                 self.system_ram[0x015E] = rng;
                 self.sync_exec_mobs();
                 if self.exec_state.sub_tick == 0 {
                     self.tick_exec_procs();
                 }
-                // If the CPU was idling in EXEC_MAIN_LOOP, dispatch a $035D hand-controller
-                // callback or an expired EXEC timer callback cleanly via the ISR return frame.
-                // When called via `$1127` (`pop_return`), the ISR pushed R5 on top of the 8-word
-                // `$1004` frame, so the frame starts 1 word lower (`sp - 1`).
-                let sp = if pop_return { cpu.r[6].wrapping_sub(1) } else { cpu.r[6] };
-                let saved_pc = self.read(sp.wrapping_sub(8));
-                if (exec::EXEC_MAIN_LOOP..=exec::EXEC_MAIN_LOOP + 2).contains(&saved_pc) {
-                    let mut dispatched: Option<(u16, u16, u16)> = None;
-                    let table = self.system_ram[0x015D];
-                    if table >= 0x4800 && self.cartridge.is_mapped(table) {
-                        // Dispatch on newly pressed keypad key (slot +2), action button (slot +4),
-                        // or disc direction (slot +0), or on release after title-screen entry.
-                        let left_edge = left != 0xFF && left != prev_left;
-                        let right_edge = right != 0xFF && right != prev_right;
-                        let release_edge = (left == 0xFF && prev_left != 0xFF)
-                            || (right == 0xFF && prev_right != 0xFF);
-                        if left_edge || right_edge {
-                            let (ctrl, player) = if left_edge {
-                                (self.input.left, 0u16)
-                            } else {
-                                (self.input.right, 1u16)
-                            };
-                            if let Some(key) = Self::decode_controller_key(ctrl.keypad) {
-                                let cb =
-                                    exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
-                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                                    dispatched = Some((cb, key, player));
-                                }
-                            } else if ctrl.action_top || ctrl.action_left || ctrl.action_right {
-                                let btn = if ctrl.action_top {
-                                    1
-                                } else if ctrl.action_left {
-                                    2
-                                } else {
-                                    3
-                                };
-                                let cb =
-                                    exec::read_bidecle(|a| self.read(a), table.wrapping_add(4));
-                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                                    dispatched = Some((cb, btn, player));
-                                } else {
-                                    // Many menu-only tables (e.g. Frogger) register only slot +2
-                                    // and expect an initial trigger to display their prompt.
-                                    let cb2 =
-                                        exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
-                                    if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
-                                        dispatched = Some((cb2, 11, player));
-                                    }
-                                }
-                            } else if let Some(dir) = ctrl.disc.exec_dir() {
-                                let cb = exec::read_bidecle(|a| self.read(a), table);
-                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                                    dispatched = Some((cb, dir, player));
-                                }
-                            }
-                        } else if release_edge && self.system_ram[..240].iter().all(|&w| w == 0) {
-                            // First release after leaving title screen onto an empty menu screen:
-                            // trigger the menu keypad callback (slot +2) so prompts appear immediately.
-                            let cb2 = exec::read_bidecle(|a| self.read(a), table.wrapping_add(2));
-                            if cb2 >= 0x4800 && self.cartridge.is_mapped(cb2) {
-                                dispatched = Some((cb2, 11, 0));
-                            }
-                        }
-                    }
-                    if dispatched.is_none()
-                        && let Some(cb) = self.exec_state.tick_timers()
-                    {
-                        dispatched = Some((cb, 0, 0));
-                    }
-                    if dispatched.is_none()
-                        && let Some(cb) = self.exec_state.pop_pending_proc()
-                    {
-                        dispatched = Some((cb, 0, 0));
-                    }
-                    if let Some((cb, arg_r0, player)) = dispatched {
-                        // Rewrite the ISR return frame in place (no stack growth):
-                        // [sp-8]=PC, [sp-7]=R0, [sp-6]=SW, [sp-5]=R1, [sp-4]=R2, ..., [sp-1]=R5.
-                        // EXEC `$035D` callbacks receive input value (key/btn/dir 0..15) in R0 and
-                        // player number (0=left, 1=right) in R1 (verified by Frogger `$55F2`).
-                        // Returning to CALLBACK_RETURN drains any remaining queued processes before
-                        // idling in EXEC_MAIN_LOOP.
-                        self.write(sp.wrapping_sub(8), cb);
-                        self.write(sp.wrapping_sub(7), arg_r0);
-                        self.write(sp.wrapping_sub(5), player);
-                        self.write(sp.wrapping_sub(4), player);
-                        self.write(sp.wrapping_sub(1), exec::CALLBACK_RETURN);
-                    }
+                self.poll_exec_input();
+                if let Some(cb) = self.exec_state.tick_timers() {
+                    self.exec_state.push_pending_proc(cb);
                 }
             }
-            ExecPhase::Boot | ExecPhase::PostTitleHook => {}
+            ExecPhase::Boot => {}
         }
 
-        // Return to $1014 (either via PULR R7 for $1127 or JR R5 for $1026/$1126).
+        // Return to $1014 (either via PULR R7 for $1127/$114E/$1150 or JR R5 for $1026/$1126).
         if pop_return {
             cpu.r[6] = cpu.r[6].wrapping_sub(1);
             cpu.r[7] = self.read(cpu.r[6]);
@@ -1990,7 +2001,7 @@ impl Bus {
                     }
                 }
 
-                let x_reg = if x != 0 && desc != 0 { x | 0x0300 } else { 0 };
+                let x_reg = if x != 0 && desc != 0 { x | 0x0200 | (attr & 0x0100) } else { 0 };
                 let mut y_reg = y;
                 if yres {
                     y_reg |= 0x0080; // YRES (16-row double vertical resolution)
