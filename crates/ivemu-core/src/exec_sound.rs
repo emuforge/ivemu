@@ -101,7 +101,7 @@ impl Bus {
 
         match mode {
             0x0C => self.tick_sfx_bytecode(),
-            0x02 | 0x06 | 0x08 | 0x0A => self.tick_music_player(mode),
+            0x02 | 0x04 | 0x06 | 0x08 | 0x0A => self.tick_music_player(mode),
             _ => {
                 self.scratch_ram[0x48] = self.scratch_ram[0x48].wrapping_sub(1);
             }
@@ -327,16 +327,28 @@ impl Bus {
                         _ => {}
                     }
                 }
+                // Opcode 0x3: 2-word modulation / control command (verified in Las Vegas Poker
+                // `$5FF1`/`$5FF4` and Body Slam `$A1B3`/`$A1BD`); consume argument word so the
+                // following `00CF`/`02CF` terminator stays aligned.
+                0x3 => {
+                    ptr = ptr.wrapping_add(1);
+                }
                 // Set channel volume directly (0x5): 1-word command.
-                // Bits 5..4 select channel: 0=A, 1=C, 2=B; bits 9..6 = volume 0..15.
+                // Bits 5..4 select channel: 0=A, 1=C, 2=B, 3=all three channels (verified in
+                // Buzz Bombers `$6C80`, Loco-Motion `$6A0E`, Las Vegas Poker `$5FF3`, Body Slam
+                // `$A1A9`); bits 9..6 = volume 0..15.
                 0x5 => {
-                    let ch: u8 = match (w >> 4) & 0x03 {
-                        0 => 0,
-                        1 => 2,
-                        _ => 1,
-                    };
                     let vol = ((w >> 6) & 0x0F) as u8;
-                    self.write_psg(11 + ch, vol);
+                    match (w >> 4) & 0x03 {
+                        0 => self.write_psg(11, vol),
+                        1 => self.write_psg(13, vol),
+                        2 => self.write_psg(12, vol),
+                        _ => {
+                            self.write_psg(11, vol);
+                            self.write_psg(12, vol);
+                            self.write_psg(13, vol);
+                        }
+                    }
                 }
                 // Opcode 0x7: either 1-word envelope channel enable (`w & 0x3F == 0x37`: bits 7,
                 // 8, 9 enable PSG hardware envelope `$30` on channels A, B, C, verified in Frogger
@@ -362,16 +374,19 @@ impl Bus {
                     self.write_psg(8, ((w >> 4) & 0x3F) as u8);
                 }
                 // Short Wait (`w & 0x3F == 0x2B`) or Envelope Shape R10 (`w & 0x3F == 0x0B`).
-                0xB => {
-                    if (w & 0x003F) == 0x000B {
+                // Other `0xB` sub-opcodes (e.g. `0x1B` in Body Slam `$A1B8`) do not pause.
+                0xB => match w & 0x003F {
+                    0x000B => {
                         let shape = ((w >> 6) & 0x0F) as u8;
                         self.write_psg(10, shape);
-                    } else {
+                    }
+                    0x002B => {
                         let ticks = (((w >> 6) & 0x0F) + 1) as u8;
                         self.scratch_ram[0x4A] = ticks;
                         break;
                     }
-                }
+                    _ => {}
+                },
                 // Envelope period R3/R7 (0xC): 2-word 16-bit period command.
                 // `R3 = next & 0xFF`; `R7 = (((w >> 4) & 0x3F) << 2) | ((next >> 8) & 0x03)`
                 // (verified in Frogger `$591D`: `3CC 222` -> `R3=$22, R7=$F2`; `$5943`: `00C 180`
@@ -389,17 +404,33 @@ impl Bus {
                     let noise = ((w >> 5) & 0x1F) as u8;
                     self.write_psg(9, noise.max(1));
                 }
-                // Long wait (0x8F) or End sound (`0x0CF` keep PSG ringing; `0x2CF` silence PSG).
-                0xF => {
-                    if (w & 0x00FF) == 0x008F {
+                // 0xF family:
+                // - `0x0F`: 2-word noise sweep delta (`$0151 = (next >> 2) & 0xFF`, Body Slam `$A1AD`)
+                // - `0x4F`: 2-word wait (`next & 0xFF` ticks, Body Slam `$A1BB`)
+                // - `0x8F`: 2-word long wait (`(next & 0xFF) + 1` ticks)
+                // - `0xCF`: end sound (`0x0CF` keep PSG ringing; `0x2CF` silence PSG)
+                0xF => match w & 0x00FF {
+                    0x000F => {
+                        let arg = self.cartridge.read(ptr).unwrap_or(0) & 0x03FF;
+                        ptr = ptr.wrapping_add(1);
+                        self.scratch_ram[0x51] = ((arg >> 2) & 0xFF) as u8;
+                    }
+                    0x004F => {
+                        let dur = (self.cartridge.read(ptr).unwrap_or(0) & 0x00FF) as u8;
+                        ptr = ptr.wrapping_add(1);
+                        self.scratch_ram[0x4A] = dur.max(1);
+                        break;
+                    }
+                    0x008F => {
                         let dur = (self.cartridge.read(ptr).unwrap_or(0) & 0x00FF) as u8;
                         ptr = ptr.wrapping_add(1);
                         self.scratch_ram[0x4A] = dur.saturating_add(1).max(1);
                         break;
-                    } else if (w & 0x00FF) == 0x00CF {
-                        // Bit 9 (`0x2CF`, verified in Frogger `$5924`/`$5949`) silences the PSG;
-                        // `0x0CF` (verified in Fathom & Biplanes) leaves PSG latched so hardware
-                        // envelopes decay naturally.
+                    }
+                    0x00CF => {
+                        // Bit 9 (`0x2CF`, verified in Frogger `$5924`/`$5949`, Body Slam `$A1C3`)
+                        // silences the PSG; `0x0CF` (Fathom, Biplanes, Las Vegas Poker) leaves PSG
+                        // latched so hardware envelopes decay naturally.
                         if (w & 0x0200) != 0 {
                             self.exec_silence_psg();
                         }
@@ -408,11 +439,12 @@ impl Bus {
                         self.scratch_ram[0x4A] = 0;
                         ptr = SOUND_IDLE_PTR;
                         break;
-                    } else {
+                    }
+                    _ => {
                         self.scratch_ram[0x4A] = 4;
                         break;
                     }
-                }
+                },
                 // Other modulation/parameter commands: consume safely.
                 _ => {}
             }
@@ -420,41 +452,79 @@ impl Bus {
         self.system_ram[0x015F] = ptr;
     }
 
-    /// Steps EXEC's music player (modes `$02`, `$06`, `$08`, `$0A`, started by `$1B27`/`$1B5D`/
-    /// `$1B95`). Uses standard 12-TET chromatic periods calibrated to observed PSG output
-    /// (note `6` -> `$025D`, `11` -> `$01C5`, `18` -> `$012E`).
+    /// Steps EXEC's music player (modes `$02`/`$04`, `$06`/`$08`, `$0A`, started by `$1B27`/
+    /// `$1B5D`/`$1B95`). Uses standard 12-TET chromatic periods calibrated to observed PSG output
+    /// (note `6` -> `$025D`, `11` -> `$01C5`, `18` -> `$012E`), `$0147` tempo multiplier, `note == 0`
+    /// rests, `note == 0x3F` extended-duration prefixes, and bit-3 staccato gaps.
     fn tick_music_player(&mut self, mode: u8) {
         if self.scratch_ram[0x48] > 1 {
             self.scratch_ram[0x48] -= 1;
             return;
         }
-        // Staccato release gap between articulated notes.
-        if mode == 0x08 {
-            self.write_psg(11, 0);
-            self.write_psg(12, 0);
-            self.write_psg(13, 0);
+        // Staccato release gap (2 silent frames) between articulated notes in modes $02 and $06.
+        if mode == 0x04 || mode == 0x08 {
+            for r in [0u8, 1, 2, 4, 5, 6, 11, 12, 13] {
+                self.write_psg(r, 0);
+            }
             self.scratch_ram[0x48] = 2;
-            self.scratch_ram[0x49] = 0x06;
+            self.scratch_ram[0x49] = mode - 2;
             return;
         }
 
-        let ptr = self.system_ram[0x015F];
-        let Some(raw) = self.cartridge.read(ptr) else {
-            self.exec_silence_psg();
-            self.scratch_ram[0x49] = 0;
-            return;
+        let tempo = u16::from(self.scratch_ram[0x47].max(1));
+        let mut ptr = self.system_ram[0x015F];
+        let mut extra_ticks: u16 = 0;
+
+        // Decode optional `note == 0x3F` extended-duration prefix word(s) (verified in Math Fun
+        // `$58E8: 03F2 00FC` -> `2 * 32 + 8 = 72` frames = `70` on + `2` off).
+        let w = loop {
+            let Some(raw) = self.cartridge.read(ptr) else {
+                self.exec_silence_psg();
+                self.scratch_ram[0x49] = 0;
+                return;
+            };
+            let word = raw & 0x03FF;
+            if word == 0 {
+                self.exec_silence_psg();
+                self.scratch_ram[0x46] = 0;
+                self.scratch_ram[0x49] = 0;
+                return;
+            }
+            ptr = ptr.wrapping_add(1);
+            if ((word >> 4) & 0x3F) == 0x3F {
+                extra_ticks = extra_ticks.saturating_add((word & 0x0F) * 32 * tempo);
+            } else {
+                break word;
+            }
         };
-        let w = raw & 0x03FF;
-        if w == 0 {
-            self.exec_silence_psg();
-            self.scratch_ram[0x46] = 0;
-            self.scratch_ram[0x49] = 0;
-            return;
-        }
-        self.system_ram[0x015F] = ptr.wrapping_add(1);
+        self.system_ram[0x015F] = ptr;
 
         let note = (w >> 4) & 0x3F;
         let dur_code = w & 0x0F;
+        let staccato = (dur_code & 0x08) != 0;
+        let base_dur: u16 = match dur_code & 0x07 {
+            0 => 4,
+            1 => 20,
+            2 => 12,
+            3 => 6,
+            4 => 8,
+            5 => 24,
+            6 => 16,
+            _ => 32,
+        };
+        let total_ticks = extra_ticks.saturating_add(base_dur * tempo).clamp(2, 255) as u8;
+
+        // Note 0 is a rest: silence all channels for the full duration (verified in Dragonfire
+        // `$59BB: 0004` and Math Fun `$58EA: 000C`).
+        if note == 0 {
+            for r in [0u8, 1, 2, 4, 5, 6, 11, 12, 13] {
+                self.write_psg(r, 0);
+            }
+            self.scratch_ram[0x48] = total_ticks;
+            self.scratch_ram[0x49] = mode;
+            return;
+        }
+
         let base_p = note_to_psg_period(note);
         self.write_psg(8, 0x38);
         self.write_psg(0, (base_p & 0xFF) as u8);
@@ -476,6 +546,7 @@ impl Bus {
             self.write_psg(12, 0x3F);
             self.write_psg(13, 0x3F);
         } else if mode == 0x06 {
+            // Mode $06 ($1B5D, verified in Dragonfire): 3-octave organ chord.
             let p_b = (base_p >> 1).max(1);
             let p_c = (base_p >> 2).max(1);
             self.write_psg(1, (p_b & 0xFF) as u8);
@@ -486,21 +557,24 @@ impl Bus {
             self.write_psg(12, 0x0F);
             self.write_psg(13, 0x0F);
         } else {
+            // Mode $02 ($1B27, verified in Math Fun, Horse Racing, Carnival, Donkey Kong):
+            // 3-channel unison at full volume.
+            self.write_psg(1, (base_p & 0xFF) as u8);
+            self.write_psg(5, ((base_p >> 8) & 0x0F) as u8);
+            self.write_psg(2, (base_p & 0xFF) as u8);
+            self.write_psg(6, ((base_p >> 8) & 0x0F) as u8);
             self.write_psg(11, 0x0F);
+            self.write_psg(12, 0x0F);
+            self.write_psg(13, 0x0F);
         }
 
-        let (ticks, next_mode) = match dur_code {
-            0x02 => (16u8, mode),
-            0x04 => (4u8, mode),
-            0x05 => (8u8, mode),
-            0x06 => (16u8, mode),
-            0x07 => (32u8, mode),
-            0x08 => (64u8, mode),
-            0x0A => (10u8, if mode == 0x06 { 0x08 } else { mode }),
-            d => (((d * 2).clamp(4, 48)) as u8, mode),
-        };
-        self.scratch_ram[0x48] = ticks;
-        self.scratch_ram[0x49] = next_mode;
+        if staccato && (mode == 0x02 || mode == 0x06) && total_ticks > 2 {
+            self.scratch_ram[0x48] = total_ticks - 2;
+            self.scratch_ram[0x49] = mode + 2;
+        } else {
+            self.scratch_ram[0x48] = total_ticks;
+            self.scratch_ram[0x49] = mode;
+        }
     }
 }
 

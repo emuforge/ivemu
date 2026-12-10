@@ -861,4 +861,98 @@ mod tests {
         assert_eq!(c.bus.stic.regs[16], 0x19F7);
         assert_eq!(c.bus.gram[62 * 8], 0xAA);
     }
+
+    #[test]
+    fn exec_music_staccato_tempo_rest_and_sfx_opcodes_match_boundary_contracts() {
+        let mut words = vec![0u16; 4096];
+        // Valid $5000 header pointing to simple idle loop.
+        words[0x0004] = 0x30;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x20;
+        words[0x000B] = 0x50;
+        words[0x0020] = 82;
+        words[0x0030] = 0x0200; // B $5030
+        words[0x0031] = 0x0001;
+
+        // $5100: Mode $02 music script: staccato note ($00FC -> 6 on + 2 off), extended prefix
+        // ($03F2 + $00FC -> 70 on + 2 off), rest ($0004 -> 8 silent), end ($0000).
+        words[0x0100] = 0x00FC;
+        words[0x0101] = 0x03F2;
+        words[0x0102] = 0x00FC;
+        words[0x0103] = 0x0004;
+        words[0x0104] = 0x0000;
+
+        // $5120: SFX script exercising ch==3 all-channel volume (`0035`), 2-word `000F 03FF` noise
+        // sweep delta (`$51 = $FF`), 2-word `00C3` alignment before `00CF` end.
+        words[0x0120] = 0x03F5; // ch=3 vol=15 on all 3 channels
+        words[0x0121] = 0x000F; // noise sweep delta
+        words[0x0122] = 0x03FF; // -> $51 = $FF
+        words[0x0123] = 0x002B; // wait 1 tick
+        words[0x0124] = 0x0035; // ch=3 vol=0 silences all 3 channels
+        words[0x0125] = 0x00C3; // 2-word op 0x3
+        words[0x0126] = 0x03A0; // argument word (must NOT be parsed as Tone A)
+        words[0x0127] = 0x00CF; // end SFX
+
+        // $5140: Note word for $1AF4 (note 19 -> period $011D, dur 4 -> 8 ticks).
+        words[0x0140] = (19 << 4) | 4;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        // Test Mode $02 unison + staccato gap + extended prefix + rest.
+        c.bus.exec_start_music(0x5100, 0x02);
+        c.bus.tick_exec_sound(); // startup delay 2 -> 1
+        c.bus.tick_exec_sound(); // fetches $00FC: 3-channel unison, 6 on + mode 0x04
+        assert_eq!(c.bus.scratch_ram[0x48], 6);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x04);
+        assert_eq!(c.bus.psg.read(11), 0x0F);
+        assert_eq!(c.bus.psg.read(12), 0x0F);
+        assert_eq!(c.bus.psg.read(13), 0x0F);
+        assert_eq!(c.bus.psg.read(0), c.bus.psg.read(1));
+        for _ in 0..6 {
+            c.bus.tick_exec_sound(); // 5 countdown ticks + 6th enters 2-frame silent gap
+        }
+        assert_eq!(c.bus.scratch_ram[0x49], 0x02);
+        assert_eq!(c.bus.scratch_ram[0x48], 2);
+        assert_eq!(c.bus.psg.read(11), 0);
+        // Advance through 2-frame gap into extended-duration note ($03F2 + $00FC = 72 = 70 + 2).
+        c.bus.tick_exec_sound();
+        c.bus.tick_exec_sound();
+        assert_eq!(c.bus.scratch_ram[0x48], 70);
+        assert_eq!(c.bus.scratch_ram[0x49], 0x04);
+        assert_eq!(c.bus.system_ram[0x015F], 0x5103);
+
+        // Advance through 70 + 2 frames into rest ($0004): must stay silent for 8 frames.
+        for _ in 0..72 {
+            c.bus.tick_exec_sound();
+        }
+        assert_eq!(c.bus.scratch_ram[0x48], 8);
+        assert_eq!(c.bus.psg.read(11), 0);
+        assert_eq!(c.bus.psg.read(12), 0);
+        assert_eq!(c.bus.psg.read(13), 0);
+
+        // Test SFX opcodes 0x5 (ch==3), 0x0F (noise sweep), 0x3 (2-word alignment) + 0x0CF.
+        c.bus.exec_start_sfx(0x5120, 0x80, 0, true);
+        c.bus.tick_exec_sound(); // startup delay
+        c.bus.tick_exec_sound(); // executes 03F5, 000F 03FF, waits 1 on 002B
+        assert_eq!(c.bus.psg.read(11), 0x0F);
+        assert_eq!(c.bus.psg.read(12), 0x0F);
+        assert_eq!(c.bus.psg.read(13), 0x0F);
+        assert_eq!(c.bus.scratch_ram[0x51], 0xFF);
+        c.bus.tick_exec_sound(); // executes 0035, 00C3 03A0, 00CF end
+        assert_eq!(c.bus.psg.read(11), 0);
+        assert_eq!(c.bus.psg.read(12), 0);
+        assert_eq!(c.bus.psg.read(13), 0);
+        assert_eq!(c.bus.scratch_ram[0x49], 0);
+
+        // Test $1AF4 note decoder.
+        c.bus.system_ram[0x015F] = 0x5140;
+        c.bus.scratch_ram[0x47] = 2;
+        c.cpu.r[5] = 0x5030;
+        c.cpu.set_pc(0x1AF4);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        assert_eq!(c.cpu.r[0], 0x011D);
+        assert_eq!(c.cpu.r[2], 16); // dur 4 (8) * tempo 2
+        assert_eq!(c.bus.system_ram[0x015F], 0x5141);
+    }
 }

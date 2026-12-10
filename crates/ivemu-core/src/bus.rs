@@ -252,6 +252,7 @@ impl Bus {
                 | 0x1A83
                 | 0x1AAD
                 | 0x1ABD
+                | 0x1AF4
                 | 0x1B27
                 | 0x1B5D
                 | 0x1B95
@@ -1492,6 +1493,49 @@ impl Bus {
                 self.tick_exec_sound();
                 cpu.r[0] = u16::from(self.scratch_ram[0x48]);
                 cpu.r[1] = 0x0148;
+                exec::return_r5(cpu);
+                Some(120)
+            }
+            // $1AF4: Read the next EXEC music note word from `[$035F]`, advance `$035F`, and return
+            // its 12-bit AY-3-8914 tone period in `R0` (0 for rest/end) and duration code in `R2`.
+            // Boundary-verified against Bump 'n' Jump (`$D1A3`).
+            0x1AF4 => {
+                let mut ptr = self.system_ram[0x015F];
+                let mut extra_ticks: u16 = 0;
+                let tempo = u16::from(self.scratch_ram[0x47].max(1));
+                let w = loop {
+                    let word = self.read(ptr) & 0x03FF;
+                    if word == 0 {
+                        break 0;
+                    }
+                    ptr = ptr.wrapping_add(1);
+                    if ((word >> 4) & 0x3F) == 0x3F {
+                        extra_ticks = extra_ticks.saturating_add((word & 0x0F) * 32);
+                    } else {
+                        break word;
+                    }
+                };
+                self.system_ram[0x015F] = ptr;
+                let note = (w >> 4) & 0x3F;
+                let period = if w == 0 || note == 0 {
+                    0
+                } else {
+                    crate::exec_sound::note_to_psg_period(note)
+                };
+                let dur = match w & 0x07 {
+                    0 => 4u16,
+                    1 => 20,
+                    2 => 12,
+                    3 => 6,
+                    4 => 8,
+                    5 => 24,
+                    6 => 16,
+                    _ => 32,
+                };
+                cpu.r[0] = period;
+                cpu.r[2] = if w == 0 { 0 } else { (extra_ticks + dur) * tempo };
+                cpu.flag_s = (period & 0x8000) != 0;
+                cpu.flag_z = period == 0;
                 exec::return_r5(cpu);
                 Some(120)
             }
