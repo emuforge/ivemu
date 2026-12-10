@@ -114,7 +114,8 @@ at entry and return without reading or copying any ROM bytes.
 | `$1A5E`, `$1A61`, `$1A62` | Slot-0 one-shot timer (`$1A5E`) and blocking EXEC sleep (`$1A61` inline / `$1A62` `R0`) via `$0143/$0144` |
 | `$1A76` | Set sound priority `$0146 = R3 & $FF`, returning via `JR R4` |
 | `$1A83` | Silence PSG `$01F0` to `$01FD` (mixer `$38`) without clearing `$0146`/`$0149`/`$014A` (`R4 = $01FE`, `R5 = 0`) |
-| `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and sound/music sequencer update (`exec_sound.rs`) |
+| `$1AAD`, `$1ABD` | Per-frame EXEC sound pre-tick and sound/music sequencer update (`exec_sound.rs`: `$0147` tempo, rests, extended-duration `0x3F` prefixes, staccato gaps, mode-`$02` 3-channel unison, mode-`$0A` decay envelope, and SFX opcodes `0x0`/`0x1`/`0x3`/`0x4`/`0x5`/`0x7`/`0x8`/`0x9`/`0xB`/`0xC`/`0xD`/`0xF`) |
+| `$1AF4` | Read next EXEC music note word from `[$035F]`, advance `$035F`, and return 12-bit PSG period in `R0` and scaled duration in `R2` |
 | `$1B27`, `$1B5D`, `$1B95` | Start EXEC 12-TET music sequence at `R5` (modes `$02`, `$06`, `$0A`, returning via `PULR R7`) |
 | `$1BBB`, `$1BBE`, `$1BBF` | Start EXEC mode-`$0C` SFX bytecode script (priority `$80`, inline `[R5]`, or `R3`, returning via `PULR R7`) |
 | `$1DDB`, `$1DDC`, `$1DDF` | Square `|R0|^2`, multiply `R0 * R1 -> R2`, and multiply-accumulate `R2 += R0 * R1` with `PULR R3` |
@@ -126,7 +127,7 @@ at entry and return without reading or copying any ROM bytes.
 ## Remaining gaps
 
 - Multi-digit blocking keypad number entry (`$18FF` -> `$194C` / `$1951` interactive state machine)
-  and direct music note-table helper (`$1AF4`) are still partial.
+  remains synchronous rather than interrupt-driven.
 - Linked child MOB offset tracking (such as two-color overlaid sprites in Popeye) and automatic
   EXEC MOB-to-MOB/border collision callback dispatch (`$12AE` / `$170F`) remain to be expanded.
 - Advanced SFX bytecode loop/sweep registers (`$0155` to `$015C`) used by a few late titles (e.g.

@@ -32,9 +32,10 @@ It opens `.int`, `.bin`, `.rom`, and `.zip` files. Its settings include **Region
 - `apps/ivemu-wasm` provides the WebAssembly core through forge's adapter.
 - `apps/ivemu-lab` provides the compatibility lab (`list`, `steady`, `sweep`, `pack`) with 140
   retail releases in `games.tsv`.
-- `apps/ivemu-dev` provides headless inspection, EXEC call surveys, savestate roundtrip checks,
-  stepped execution verification, and `--features firmware` boundary comparison (`identify-firmware`,
-  `compare`, `fw-sweep`, `fw-diff`).
+- `apps/ivemu-dev` provides headless inspection (including `--backtab` and `--shot`), EXEC call
+  surveys, savestate roundtrip checks, stepped execution verification, and `--features firmware`
+  boundary comparison (`identify-firmware`, `compare`, `fw-sweep` with PSG audio fingerprinting,
+  `fw-diff`, `fw-grom`, `fw-snap`).
 - The desktop app has not yet had a full scripted UI run
   ([how](https://github.com/emuforge/harness/blob/main/guides/playbooks/test-app.md)), and the
   libretro and WebAssembly cores have not yet been tested inside external front ends.
@@ -63,12 +64,12 @@ Each guess is marked in the code with what it rests on.
   a logic analyzer or bus probe.
 - **EXEC game engine coverage:** boundary-compared against the developer's own 8 KB base EXEC dump
   using `forge-firmware` across 210 retail titles. Cartridges with their own VBlank ISR/game loop as
-  well as many EXEC-based titles run with graphics and sound; remaining gaps include interactive
-  multi-digit keypad entry (`$194C`/`$1951`), `$1AF4` note-table decoding, linked child MOB offsets,
-  and automatic EXEC collision callback dispatch (`$12AE`/`$170F`).
-- **STIC cycle timing:** VBlank (`3,796` cycles) and active display (`11,138` cycles NTSC) are
-  modeled at the VBlank/active-display boundary rather than exact per-scanline BUSRQ cycle
-  stealing.
+  well as many EXEC-based titles run with graphics and sound; remaining gaps include
+  interrupt-driven multi-digit keypad entry (`$194C`/`$1951`), linked child MOB offsets, and
+  automatic EXEC collision callback dispatch (`$12AE`/`$170F`).
+- **STIC cycle timing:** VBlank Period 1 (`2,900` cycles NTSC for STIC registers), VBlank Period 2
+  (`3,791` cycles for GRAM/GROM and `SR1`), and active display (`11,143` cycles) are modeled at
+  window boundaries rather than exact per-scanline BUSRQ cycle stealing.
 - **Original GROM cards 96–255:** drawn from scratch by documented geometric/sprite role; titles
   that rely on exact Mattel artwork in upper GROM cards may show visual differences.
 - **Intellivoice RESROM:** Mattel's built-in 2 KB phrase ROM is proprietary and not redistributed;

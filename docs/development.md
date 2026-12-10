@@ -47,8 +47,10 @@ without reading or displaying ROM bytes
 cargo build --release -p ivemu-dev --features firmware
 ivemu-dev identify-firmware DUMP.bin
 ivemu-dev compare GAME.zip --firmware EXEC.bin --grom GROM.bin --frames 600
-ivemu-dev fw-sweep /path/to/roms --firmware EXEC.bin --grom GROM.bin --frames 3000 --jobs 8 --out /tmp/ivemu-fw/sweep
-ivemu-dev fw-diff GAME.zip --firmware EXEC.bin --grom GROM.bin --frames 450 --shots 150,300 --out /tmp/ivemu-fw/diff
+ivemu-dev fw-sweep /path/to/roms --firmware EXEC.bin --grom GROM.bin --frames 900 --jobs 8 --out /tmp/ivemu-fw/sweep
+ivemu-dev fw-diff GAME.zip --firmware EXEC.bin --grom GROM.bin --frames 450 --shots 150,300 --psg-trace --out /tmp/ivemu-fw/diff
+ivemu-dev fw-grom /path/to/roms --firmware EXEC.bin --grom GROM.bin --frames 450 --jobs 8
+ivemu-dev fw-snap GAME.zip --firmware EXEC.bin --grom GROM.bin --frames 300 --out /tmp/ivemu-fw/snap.png --wav /tmp/ivemu-fw/snap.wav
 ```
 
 Keep `--out` outside any git repository (`ivemu-dev` refuses paths inside a repository).
