@@ -65,6 +65,12 @@ pub struct Bus {
     audio_samples: Vec<i16>,
     /// Power-on RAM fill byte.
     ram_fill: u8,
+    /// Developer-only log of data reads from EXEC ROM (`$1000`–`$1FFF`) for `forge-firmware`
+    /// masking. Always `None` during normal execution.
+    pub exec_reads: Option<Vec<u16>>,
+    /// Developer-only log of chip/port writes `(addr, value)` for `forge-firmware` comparison.
+    /// Always `None` during normal execution.
+    pub port_writes: Option<Vec<(u16, u16)>>,
 }
 
 impl Bus {
@@ -89,6 +95,8 @@ impl Bus {
             audio_accum: 0.0,
             audio_samples: Vec::with_capacity(2048),
             ram_fill,
+            exec_reads: None,
+            port_writes: None,
         };
         bus.reset_hardware();
         bus
@@ -106,6 +114,128 @@ impl Bus {
             self.grom = g;
         }
         self.builtin_exec = false;
+    }
+
+    /// Switches back to our built-in open-source EXEC replacement (for `forge-firmware`
+    /// `Watched::use_ours`), parsing the active cartridge header so built-in EXEC traps see the
+    /// same header and RNG state as the running console.
+    pub fn install_builtin_exec(&mut self) {
+        self.exec_rom = exec::build_exec_rom();
+        self.builtin_exec = true;
+        let hdr_base = {
+            let b = self.system_ram[0x00F0];
+            if b >= 0x4800 { b } else { 0x5000 }
+        };
+        self.exec_state.header = exec::parse_header_at(|a| self.peek(a), hdr_base);
+        self.exec_state.phase = ExecPhase::RunningGame;
+        if self.system_ram[0x015E] != 0 {
+            self.exec_state.rng_state = self.system_ram[0x015E];
+        }
+    }
+
+    /// Side-effect-free read of a 16-bit bus address (for developer diagnostics and
+    /// `forge-firmware`).
+    #[must_use]
+    pub fn peek(&self, addr: u16) -> u16 {
+        match addr {
+            0x0000..=0x003F => self.stic.regs[usize::from(addr)],
+            0x0100..=0x01EF => u16::from(self.scratch_ram[usize::from(addr - 0x0100)]),
+            0x01F0..=0x01FF => u16::from(self.psg.read((addr & 0x000F) as u8)),
+            0x0200..=0x035F => self.system_ram[usize::from(addr - 0x0200)],
+            0x1000..=0x1FFF => self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF,
+            0x3000..=0x37FF => u16::from(self.grom[usize::from(addr - 0x3000)]),
+            0x3800..=0x3FFF => u16::from(self.gram[usize::from(addr & 0x01FF)]),
+            _ => self.cartridge.read(addr).unwrap_or(0xFFFF),
+        }
+    }
+
+    /// Returns `true` if `addr` (`$1000`–`$1FFF`) has an explicit handler in our built-in EXEC.
+    #[must_use]
+    pub const fn is_builtin_exec_handled(addr: u16) -> bool {
+        matches!(
+            addr,
+            0x1000
+                | 0x1004..=0x101D
+                | 0x1026
+                | 0x1041
+                | 0x108F
+                | 0x1126
+                | 0x1127
+                | 0x114E
+                | 0x1150
+                | 0x11FA
+                | 0x141C
+                | 0x14F1
+                | 0x1607
+                | 0x160A
+                | 0x1629
+                | 0x1668
+                | 0x1670
+                | 0x167D
+                | 0x169E
+                | 0x16B2
+                | 0x16B4
+                | 0x16CF
+                | 0x16D5
+                | 0x16DB
+                | 0x16E6
+                | 0x16F7
+                | 0x1730
+                | 0x1731
+                | 0x1738
+                | 0x1739
+                | 0x1741
+                | 0x1742
+                | 0x1745
+                | 0x174F
+                | 0x1757
+                | 0x1760
+                | 0x1766
+                | 0x176C
+                | 0x1772
+                | 0x1777
+                | 0x17A3
+                | 0x17B3
+                | 0x17C0
+                | 0x17C1
+                | 0x17D5
+                | 0x1831
+                | 0x1838
+                | 0x1844
+                | 0x1867
+                | 0x187B
+                | 0x189E
+                | 0x189F
+                | 0x18AD
+                | 0x18C5
+                | 0x18C6
+                | 0x18FF
+                | 0x1910
+                | 0x1937
+                | 0x19A1
+                | 0x19A3
+                | 0x19A8
+                | 0x19AD
+                | 0x1A2F
+                | 0x1A61
+                | 0x1A62
+                | 0x1A83
+                | 0x1AAD
+                | 0x1ABD
+                | 0x1B27
+                | 0x1B95
+                | 0x1BBB
+                | 0x1BBE
+                | 0x1BBF
+                | 0x1DDC
+                | 0x1DF8
+                | 0x1DFB
+                | 0x1EB4
+                | 0x1EBD
+                | 0x1ED5
+                | 0x1F35
+                | 0x1FE0..=0x1FFF
+        )
     }
 
     /// Resets RAM, STIC, PSG, Intellivoice, and built-in EXEC state.
@@ -1464,6 +1594,13 @@ impl Bus {
 }
 
 impl CpuBus for Bus {
+    fn fetch(&mut self, addr: u16) -> u16 {
+        if (0x1000..=0x1FFF).contains(&addr) {
+            return self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF;
+        }
+        self.read(addr)
+    }
+
     fn read(&mut self, addr: u16) -> u16 {
         let video_ok = self.in_vblank || !self.stic.is_display_active();
         match addr {
@@ -1472,7 +1609,12 @@ impl CpuBus for Bus {
             0x0100..=0x01EF => u16::from(self.scratch_ram[usize::from(addr - 0x0100)]),
             0x01F0..=0x01FF => u16::from(self.psg.read((addr & 0x000F) as u8)),
             0x0200..=0x035F => self.system_ram[usize::from(addr - 0x0200)],
-            0x1000..=0x1FFF => self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF,
+            0x1000..=0x1FFF => {
+                if let Some(reads) = &mut self.exec_reads {
+                    reads.push(addr);
+                }
+                self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF
+            }
             0x3000..=0x37FF => {
                 if video_ok {
                     u16::from(self.grom[usize::from(addr - 0x3000)])
@@ -1493,6 +1635,11 @@ impl CpuBus for Bus {
 
     fn write(&mut self, addr: u16, value: u16) {
         let video_ok = self.in_vblank || !self.stic.is_display_active();
+        if let Some(writes) = &mut self.port_writes
+            && matches!(addr, 0x0000..=0x003F | 0x0080..=0x0081 | 0x01F0..=0x01FF | 0x3800..=0x3FFF)
+        {
+            writes.push((addr, value));
+        }
         match addr {
             0x0000..=0x003F => self.stic.write(addr, value, video_ok),
             0x0040..=0x005F => self.cartridge.write(addr, value),

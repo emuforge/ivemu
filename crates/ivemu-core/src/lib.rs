@@ -175,6 +175,42 @@ impl Console {
         cyc
     }
 
+    /// Starts a frame for cycle-stepped driving (`forge-firmware`), returning `(vblank_end, frame_end)`
+    /// cycle timestamps.
+    pub fn begin_frame(&mut self, input: Input) -> (u64, u64) {
+        self.bus.clear_audio();
+        self.bus.input = input;
+        self.bus.sync_input();
+        self.bus.in_vblank = true;
+        self.bus.stic.start_vblank();
+        let start = self.bus.total_cycles;
+        let vblank_end = start + u64::from(self.bus.stic.region.vblank_cycles());
+        let frame_end = start + u64::from(self.bus.stic.region.cycles_per_frame());
+        (vblank_end, frame_end)
+    }
+
+    /// Advances one instruction within a frame started by [`Console::begin_frame`], transitioning
+    /// out of VBlank once `total_cycles >= vblank_end`. Returns `true` if a hardware VBlank
+    /// interrupt was taken on this step.
+    pub fn step_in_frame(&mut self, vblank_end: u64) -> bool {
+        if self.bus.in_vblank && self.bus.total_cycles >= vblank_end {
+            self.bus.stic.end_vblank();
+            self.bus.in_vblank = false;
+        }
+        let was_pending = self.bus.stic.irq_pending;
+        self.step_one();
+        was_pending && !self.bus.stic.irq_pending
+    }
+
+    /// Finishes a frame started by [`Console::begin_frame`], rendering the STIC framebuffer.
+    pub fn end_frame(&mut self) {
+        if self.bus.in_vblank {
+            self.bus.stic.end_vblank();
+            self.bus.in_vblank = false;
+        }
+        self.bus.render_stic_frame();
+    }
+
     /// Returns the most recently rendered `RGBA8` framebuffer (`WIDTH * HEIGHT * 4` bytes).
     #[must_use]
     pub fn framebuffer(&self) -> &[u8] {

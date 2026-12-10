@@ -9,23 +9,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ivemu_core::{Console, Controller, Disc, HEIGHT, Input, Settings, WIDTH};
-
 #[cfg(feature = "firmware")]
-const KNOWN_EXEC_DUMPS: &[forge_firmware::Known] = &[
-    forge_firmware::Known {
-        sha1: "5a65b922b562cb1f57dab51b73151283f0e20c7a",
-        name: "Intellivision Executive ROM (World)",
-    },
-    forge_firmware::Known {
-        sha1: "507120a557188022d275478642041f8665f97e29",
-        name: "Intellivision II Executive ROM",
-    },
-    forge_firmware::Known {
-        sha1: "b7ccb38b881d7f8426cd6f1f8a7aabbd31784fc5",
-        name: "Intellivision ECS EXEC-BASIC ROM (24 KB, not base EXEC)",
-    },
-];
+mod compare;
+
+use ivemu_core::{Console, Controller, Disc, HEIGHT, Input, Settings, WIDTH};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,7 +33,13 @@ fn main() -> ExitCode {
         "diag" => cmd_diag(&args[1..]),
         "shot" => cmd_shot(&args[1..]),
         #[cfg(feature = "firmware")]
-        "identify-firmware" => cmd_identify_firmware(&args[1..]),
+        "identify-firmware" => compare::cmd_identify_firmware(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "compare" => compare::cmd_compare(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "fw-sweep" => compare::cmd_fw_sweep(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "fw-diff" => compare::cmd_fw_diff(&args[1..]),
         _ => {
             usage();
             ExitCode::FAILURE
@@ -683,19 +676,5 @@ fn cmd_shot(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     println!("wrote {} ({WIDTH}x{HEIGHT} at frame {frames})", args[2]);
-    ExitCode::SUCCESS
-}
-
-#[cfg(feature = "firmware")]
-fn cmd_identify_firmware(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else { return ExitCode::FAILURE };
-    let Ok(bytes) = fs::read(path) else {
-        eprintln!("cannot read {path}");
-        return ExitCode::FAILURE;
-    };
-    match forge_firmware::identify(&bytes, KNOWN_EXEC_DUMPS) {
-        Ok(name) => println!("{name} ({} bytes)", bytes.len()),
-        Err(sha1) => println!("unknown dump: sha1={sha1} ({} bytes)", bytes.len()),
-    }
     ExitCode::SUCCESS
 }

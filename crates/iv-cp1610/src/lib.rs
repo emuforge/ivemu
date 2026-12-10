@@ -37,6 +37,11 @@ pub trait Bus {
     /// in bits 15..=8).
     fn read(&mut self, addr: u16) -> u16;
 
+    /// Fetches a 16-bit instruction or immediate operand word from `addr` (defaults to [`Bus::read`]).
+    fn fetch(&mut self, addr: u16) -> u16 {
+        self.read(addr)
+    }
+
     /// Writes a 16-bit word to `addr`.
     fn write(&mut self, addr: u16, value: u16);
 
@@ -164,7 +169,7 @@ impl Cp1610 {
     fn fetch(&mut self, bus: &mut impl Bus) -> u16 {
         let addr = self.r[7];
         self.r[7] = addr.wrapping_add(1);
-        bus.read(addr)
+        bus.fetch(addr)
     }
 
     /// Sets `S` (bit 15) and `Z` from a 16-bit result.
@@ -630,15 +635,19 @@ impl Cp1610 {
             }
         } else if sdbd {
             let addr = self.r[mode];
-            let lo = bus.read(addr) & 0x00FF;
-            let hi = bus.read(addr.wrapping_add(1)) & 0x00FF;
+            let lo = if mode == 7 { bus.fetch(addr) } else { bus.read(addr) } & 0x00FF;
+            let hi = if mode == 7 {
+                bus.fetch(addr.wrapping_add(1))
+            } else {
+                bus.read(addr.wrapping_add(1))
+            } & 0x00FF;
             if mode >= 4 {
                 self.r[mode] = addr.wrapping_add(2);
             }
             ((hi << 8) | lo, 10)
         } else {
             let addr = self.r[mode];
-            let val = bus.read(addr);
+            let val = if mode == 7 { bus.fetch(addr) } else { bus.read(addr) };
             if mode >= 4 {
                 self.r[mode] = addr.wrapping_add(1);
             }
