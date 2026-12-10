@@ -5,9 +5,6 @@
 //! the exact same [`CORE`] and [`EMULATOR`].
 #![deny(unsafe_code)]
 
-use std::path::Path;
-
-use forge_app::files;
 use forge_app::screen::Screen;
 use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting, Start, Values,
@@ -86,6 +83,7 @@ static SETTINGS: [Setting; 2] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "intellivoice",
@@ -95,6 +93,7 @@ static SETTINGS: [Setting; 2] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
 ];
 
@@ -111,7 +110,7 @@ pub static EMULATOR: Emulator = Emulator {
 Disc: D-pad, left stick, or arrow keys
 Action buttons: south (top), west (bottom-left), east (bottom-right)
 Keypad: number keys 0-9, Backspace (Clear), Enter (Enter), or gamepad Start (Enter) / Select (Clear) / North (1)",
-    load: |game, start| Ok(Box::new(Game::load(game, start, None)?)),
+    load: |game, start| Ok(Box::new(Game::load(game, start)?)),
 };
 
 /// Best-effort TV standard from parenthesized/bracketed region tags in the filename.
@@ -154,27 +153,12 @@ struct Game {
 }
 
 impl Game {
-    fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        // Read raw archive directly if `.zip` so ivemu-core can pair `.bin` + `.cfg` or prefer `.rom`.
-        let is_zip = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-        let game = if is_zip {
-            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?
-        } else {
-            files::read_game(path, &["int", "bin", "rom"])?
-        };
-        let name = path.file_name().and_then(|n| n.to_str());
-        Ok(Box::new(Self::load(&game, start, name)?))
-    }
-
-    fn load(game: &[u8], start: &Start, name: Option<&str>) -> Result<Self, String> {
+    fn load(game: &[u8], start: &Start) -> Result<Self, String> {
         let cartridge = Cartridge::load(game).map_err(|e| e.to_string())?;
         let region = match start.settings()[0] {
             1 => Region::Ntsc,
             2 => Region::Pal,
-            _ => name.and_then(region_from_name).unwrap_or(Region::Ntsc),
+            _ => start.game_name().and_then(region_from_name).unwrap_or(Region::Ntsc),
         };
         let intellivoice = start.settings()[1] == 0;
         let settings = Settings { region, ram_fill: 0, intellivoice };
@@ -304,7 +288,7 @@ impl Console for Game {
 }
 
 /// The core as a front end (libretro, Wasm, multi-core host) takes it.
-pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(Game::open) };
+pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Files };
 
 /// Desktop metadata (icon and `.desktop` entry).
 pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
@@ -317,7 +301,7 @@ pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
 #[cfg(not(target_os = "android"))]
 pub fn main() -> std::process::ExitCode {
     forge_app::desktop::set(DESKTOP);
-    forge_app::standalone::main_with_paths(&EMULATOR, Game::open)
+    forge_app::standalone::main(&EMULATOR)
 }
 
 /// Android entry point (`NativeActivity`).
@@ -325,7 +309,7 @@ pub fn main() -> std::process::ExitCode {
 #[allow(unsafe_code, reason = "the activity finds the app by this name")]
 #[unsafe(no_mangle)]
 fn android_main(app: forge_app::standalone::AndroidApp) {
-    forge_app::standalone::android_main_with_paths(&EMULATOR, Game::open, app);
+    forge_app::standalone::android_main(&EMULATOR, app);
 }
 
 #[cfg(test)]
@@ -336,7 +320,7 @@ mod tests {
     fn sound_is_interleaved_stereo_matching_sample_and_frame_rates() {
         let rom = vec![0u8; 8192];
         for region_idx in [1, 2] {
-            let mut game = Game::load(&rom, &Start::for_tests(&[region_idx, 0]), None).unwrap();
+            let mut game = Game::load(&rom, &Start::for_tests(&[region_idx, 0])).unwrap();
             let idle = [Input::default(); PLAYERS];
             game.step(&idle).unwrap();
             game.step(&idle).unwrap();

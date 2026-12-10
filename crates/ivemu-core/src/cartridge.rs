@@ -16,9 +16,6 @@
 //!   declared or left unmapped by ROM).
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{Cursor, Read};
-
 use forge_state::{StateIo, Stateful};
 
 /// Errors returned while loading a cartridge image.
@@ -104,27 +101,23 @@ impl Cartridge {
     }
 
     /// Loads the best cartridge entry from a `.zip` archive (plus optional `.cfg`).
-    #[cfg(not(target_arch = "wasm32"))]
     fn load_zip(data: &[u8]) -> Result<Self, Error> {
-        let mut archive =
-            zip::ZipArchive::new(Cursor::new(data)).map_err(|e| Error::Archive(e.to_string()))?;
+        let archive = forge_zip::Archive::open(data).map_err(Error::Archive)?;
 
         let mut cfg_text: Option<String> = None;
         let mut rom_entry: Option<Vec<u8>> = None;
         let mut bin_entry: Option<Vec<u8>> = None;
 
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i).map_err(|e| Error::Archive(e.to_string()))?;
-            if file.is_dir() {
+        for (i, entry) in archive.entries().iter().enumerate() {
+            if entry.is_dir() {
                 continue;
             }
-            let name = file.name().map_err(|e| Error::Archive(e.to_string()))?.to_ascii_lowercase();
+            let name = entry.name().to_ascii_lowercase();
             // Reject absurdly large entries (> 2 MiB) before allocating.
-            if file.size() > 2 * 1024 * 1024 {
+            if entry.size() > 2 * 1024 * 1024 {
                 continue;
             }
-            let mut buf = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut buf).map_err(|e| Error::Archive(e.to_string()))?;
+            let buf = archive.read_entry(i, 2 * 1024 * 1024).map_err(Error::Archive)?;
 
             if name.ends_with(".cfg") {
                 if let Ok(s) = String::from_utf8(buf) {
@@ -146,11 +139,6 @@ impl Cartridge {
             return Self::load_raw_bin(&bin, cfg_text.as_deref());
         }
         Err(Error::Archive("no .int, .bin, or .rom file found in archive".into()))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn load_zip(_data: &[u8]) -> Result<Self, Error> {
-        Err(Error::Archive("zip archives must be unpacked by the host on WebAssembly".into()))
     }
 
     /// Parses an Intellicart / Cuttle Cart 3 `.rom` image (`0xA8`, `0x41`, or `0x61`).
