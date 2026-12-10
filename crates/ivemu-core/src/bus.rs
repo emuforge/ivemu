@@ -2503,24 +2503,31 @@ impl Bus {
                 let (x_reg, y_reg, a_reg) = if use_exec_gram {
                     let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
                     let pic_idx = self.read(desc.wrapping_add(5)) & 0x00FF;
+                    let is_double_res = (attr & 0x0040) != 0;
                     let frame_off = if num_frames > 1 {
-                        ((self.exec_state.frame_count / 6) % u32::from(num_frames)) as u16 * 2
+                        ((self.exec_state.frame_count / 6) % u32::from(num_frames)) as u16
+                            * if is_double_res { 2 } else { 1 }
                     } else {
                         0
                     };
                     let src = mob_base.wrapping_add(pic_idx.wrapping_add(frame_off) * 8);
-                    // EXEC assigns fixed double-res GRAM slot `62 - m * 2` (62, 60, ..., 48)
-                    // to MOB `m`, verified across AD&D, Boxing, Blockade Runner, Crazy Clones.
-                    let card = 62 - m * 2;
+                    // Cartridge header `$5014..=$501B` specifies each MOB's GRAM byte offset
+                    // (`card * 8`, e.g., `1F0..180` in BurgerTime, `190..1F0` with shared slot
+                    // `1C0` in Frogger, `0F0..080` in Astrosmash, single-res `1E8`/`1E0` in
+                    // Night Stalker).
+                    let card = self.exec_state.header.mob_gram_card(m);
+                    let copy_bytes = if is_double_res { 16usize } else { 8usize };
                     if x != 0 && self.cartridge.is_mapped(src) {
-                        for i in 0..16usize {
+                        for i in 0..copy_bytes {
+                            let dst = (card * 8 + i) & 0x01FF;
                             if let Some(w) = self.cartridge.read(src.wrapping_add(i as u16)) {
-                                self.gram[card * 8 + i] = (w & 0x00FF) as u8;
+                                self.gram[dst] = (w & 0x00FF) as u8;
                             }
                         }
                     }
                     // EXEC `[base+0]` attribute mapping (verified bit-for-bit across Popeye,
-                    // AD&D, Armor Battle, BurgerTime, and Lock 'N' Chase):
+                    // AD&D, Armor Battle, BurgerTime, Lock 'N' Chase, Shark! Shark!, Night
+                    // Stalker, and Frogger):
                     //   bit 13 ($2000) -> STIC X XSIZE  ($0400)
                     //   bit 12 ($1000) -> STIC X VIS    ($0200)
                     //   bit 11 ($0800) -> STIC X INTR   ($0100)
@@ -2529,6 +2536,7 @@ impl Bus {
                     //   bit  8 ($0100) -> STIC Y YSIZE4 ($0200)
                     //   bit  7 ($0080) -> STIC Y YSIZE2 ($0100)
                     //   bit  6 ($0040) -> STIC Y YRES   ($0080)
+                    //   bit  5 ($0020) -> STIC A PRIO   ($2000)
                     //   bit  4 ($0010) -> STIC A FG[3]  ($1000)
                     //   bits 2..0      -> STIC A FG[2:0]
                     let xsize = if (attr & 0x2000) != 0 { 0x0400 } else { 0 };
@@ -2537,7 +2545,7 @@ impl Bus {
                     let xr = if x != 0 && desc != 0 { x | xsize | vis | intr } else { 0 };
 
                     let mut yr = y;
-                    if (attr & 0x0040) != 0 {
+                    if is_double_res {
                         yr |= 0x0080; // YRES
                     }
                     if (attr & 0x0080) != 0 {
@@ -2555,7 +2563,7 @@ impl Bus {
 
                     let fg_lo = attr & 0x0007;
                     let fg_hi = if (attr & 0x0010) != 0 { 0x1000 } else { 0 };
-                    let prio = if (attr & 0x4000) != 0 { 0x2000 } else { 0 };
+                    let prio = if (attr & 0x0020) != 0 { 0x2000 } else { 0 };
                     let ar = prio | fg_hi | 0x0800 | ((card as u16) << 3) | fg_lo;
                     (xr, yr, ar)
                 } else {
@@ -2826,6 +2834,18 @@ impl Stateful for Bus {
         self.system_ram.state(io);
         self.gram.state(io);
         self.exec_state.state(io);
+        if io.loading() {
+            let b = self.system_ram[0x00F0];
+            let hdr_base = if b >= 0x4800 && (b & 0x0FFF) == 0 && self.cartridge.is_mapped(b) {
+                b
+            } else {
+                0x5000
+            };
+            for m in 0..8usize {
+                self.exec_state.header.mob_gram_offsets[m] =
+                    self.peek(hdr_base.wrapping_add(0x14 + m as u16)) & 0x03FF;
+            }
+        }
         self.input.state(io);
         self.in_vblank1.state(io);
         self.in_vblank.state(io);

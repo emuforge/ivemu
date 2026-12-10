@@ -1656,14 +1656,34 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     }
 
     if mob_diff {
+        print!("\nCart header $500C..$501B:");
+        for a in 0x500Cu16..=0x501Bu16 {
+            print!(" {:03X}", ours.bus.peek(a) & 0x03FF);
+        }
+        println!();
         println!("\nEXEC object records ($031D..$035C): real vs ours:");
         for m in 0..8usize {
             let b = 0x011D + m * 8;
             let r = &real.bus.system_ram[b..b + 8];
             let o = &ours.bus.system_ram[b..b + 8];
             println!(
-                "  OBJ{m} real=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X}] ours=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X}]",
-                r[0], r[1], r[2], r[3], r[4], r[5], o[0], o[1], o[2], o[3], o[4], o[5]
+                "  OBJ{m} real=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X}] ours=[{:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X} {:04X}]",
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                o[0],
+                o[1],
+                o[2],
+                o[3],
+                o[4],
+                o[5],
+                o[6],
+                o[7]
             );
         }
     }

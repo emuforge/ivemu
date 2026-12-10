@@ -88,7 +88,7 @@ observe the expected addresses:
    - If `$7000` is mapped and either `$5000` is unmapped or `$7000` starts with a single `DIS`
      (`$0003`) followed by a non-`$0003` opcode (the Atarisoft and ECS-style direct-boot signature),
      it enters `$7000` directly.
-3. Otherwise it parses the `$5000` to `$5013` cartridge header (also callable at runtime via `$1041`
+3. Otherwise it parses the `$5000` to `$501B` cartridge header (also callable at runtime via `$1041`
    using the header address in `$02F0`):
    - `$5000/$5001`: MOB picture base (`mob_pic_base`)
    - `$5002/$5003`: periodic process table pointer (`process_table`)
@@ -100,6 +100,10 @@ observe the expected addresses:
    - `$500D`: STIC border extension (`$0032`), `$500E`: display mode (`0` = Color Stack, non-zero =
      FG/BG), `$500F` to `$5012`: initial Color Stack (`$0028` to `$002B`), `$5013`: border color
      (`$002C`).
+   - `$5014` to `$501B`: per-MOB GRAM byte offsets (`card * 8`, `0x000` to `0x1F8`) for MOBs `0..7`
+     (for example `1F0..180` in BurgerTime, `190..1F0` with shared slot `1C0` in Frogger so cards
+     `48..49` remain free for road cars, `0F0..080` in Astrosmash, and single-res `1E8`/`1E0` in
+     Night Stalker).
 4. If `$500C` bit 7 is set, EXEC calls the code right after the title NUL with `R5 = $1FE0` and
    `$1FE0` pushed on the stack. Returning to `$1FE0` displays ivemu's built-in title screen (which
    carries no console-maker branding, and preserves BACKTAB if the hook already drew custom title
@@ -153,12 +157,13 @@ has 4 words: `[addr_lo, addr_hi, period_lo, init_status]`.
 During VBlank, `exec_default_isr` (and `$1154` / `$11FA` / `$17D5`) synchronizes the 8 EXEC object
 records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
 
-- **Fixed double-res GRAM slots:** EXEC assigns double-resolution GRAM pair `62 - m*2` (`62, 60,
-  ..., 48`) to MOB `m`, copying 16 rows from `$5000` (`mob_pic_base`) indexed by the object's ROM
-  descriptor (`desc + 4` frame count, `desc + 5` starting picture index).
+- **Per-MOB GRAM slots (`$5014` to `$501B`):** EXEC assigns MOB `m` the GRAM card specified by
+  cartridge header word `$5014 + m` (`(word >> 3) & 0x3F`), copying 16 rows when double-resolution
+  (`YRES`, `[base + 0]` bit 6) is set or 8 rows when single-resolution is set from `$5000`
+  (`mob_pic_base`) indexed by the object's ROM descriptor (`desc + 4` frame count, `desc + 5`
+  starting picture index).
 - **Attribute bit translation (`[base + 0]`):** verified bit-for-bit across Popeye, AD&D, Armor
-  Battle, BurgerTime, and Lock 'N' Chase:
-  - bit 14 (`$4000`) -> STIC A `PRIO` (`$2000`)
+  Battle, BurgerTime, Lock 'N' Chase, Shark! Shark!, Night Stalker, and Frogger:
   - bit 13 (`$2000`) -> STIC X `XSIZE` (`$0400`)
   - bit 12 (`$1000`) -> STIC X `VIS` (`$0200`)
   - bit 11 (`$0800`) -> STIC X `INTR` (`$0100`)
@@ -167,6 +172,7 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
   - bit 8 (`$0100`) -> STIC Y `YSIZE4` (`$0200`)
   - bit 7 (`$0080`) -> STIC Y `YSIZE2` (`$0100`)
   - bit 6 (`$0040`) -> STIC Y `YRES` (`$0080`)
+  - bit 5 (`$0020`) -> STIC A `PRIO` (`$2000`)
   - bit 4 (`$0010`) -> STIC A `FG[3]` (`$1000`), bits 2..0 -> STIC A `FG[2:0]`.
 - **Homing velocity and `[base + 6]` completion callbacks:** on each 20 Hz tick, active objects step
   their 8.8 `(X, Y)` positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`) and

@@ -790,15 +790,16 @@ mod tests {
         words[0x0001] = 0x50;
         words[0x0004] = 0x30; // MAIN = $5030
         words[0x0005] = 0x50;
-        words[0x000A] = 0x14;
+        words[0x000A] = 0x20;
         words[0x000B] = 0x50;
         words[0x000C] = 0x0080;
-        words[0x0014] = 82;
-        words[0x0015] = u16::from(b'I');
-        words[0x0016] = 0;
-        words[0x0017] = 0x02FD;
-        words[0x0018] = 0x0003;
-        words[0x0019] = 0x00AF;
+        words[0x0014] = 0x01F0; // MOB 0 -> GRAM card 62
+        words[0x0020] = 82;
+        words[0x0021] = u16::from(b'I');
+        words[0x0022] = 0;
+        words[0x0023] = 0x02FD;
+        words[0x0024] = 0x0003;
+        words[0x0025] = 0x00AF;
 
         // $5030 (MAIN): install $5060 into $035D, call JSR R5, $14F1 in a custom loop, then halt.
         // Loop writes $0201 = $BEEF after $14F1 returns so we prove $14F1 resumed the caller!
@@ -1303,5 +1304,77 @@ mod tests {
             c.run_frame(Input::default());
         }
         assert_eq!(c.bus.scratch_ram[0x6B], 0);
+    }
+
+    #[test]
+    fn exec_mob_gram_offsets_single_res_and_prio() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52; // mob_pic_base = $5200
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x0030] = 82;
+        // $5014..$501B custom MOB GRAM byte offsets (Frogger-style: MOB 7 at card 62, leaving
+        // card 48/49 untouched; MOB 0 single-res at card 60; MOB 1 single-res at card 61).
+        words[0x0014] = 0x01E0; // MOB 0 -> card 60
+        words[0x0015] = 0x01E8; // MOB 1 -> card 61
+        words[0x001B] = 0x01F0; // MOB 7 -> card 62
+
+        words[0x0040] = 0x00AF; // MAIN: JR R5
+
+        // Descriptor $5100 -> pic_idx 0 (1 frame).
+        words[0x0104] = 0x0001;
+        words[0x0105] = 0x0000;
+        // Descriptor $5110 -> pic_idx 2 (1 frame).
+        words[0x0114] = 0x0001;
+        words[0x0115] = 0x0002;
+        for i in 0..16 {
+            words[0x0200 + i] = 0x00AA; // pic 0..1 (16 bytes)
+        }
+        for i in 0..8 {
+            words[0x0210 + i] = 0x0055; // pic 2 (8 bytes)
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+
+        let mut act = Input::default();
+        act.left.action_top = true;
+        for f in 0..18 {
+            c.run_frame(if f == 12 { act } else { Input::default() });
+        }
+
+        // Seed card 48/49 (road car area) and card 61 (MOB 1 single-res slot).
+        c.bus.gram[48 * 8..50 * 8].fill(0x3C);
+        c.bus.gram[61 * 8..62 * 8].fill(0x77);
+
+        // MOB 7: double-res ($0040) + PRIO bit 5 ($0020) -> card 62/63, PRIO ($2000) set.
+        let b7 = 0x011D + 7 * 8;
+        c.bus.system_ram[b7] = 0x1866;
+        c.bus.system_ram[b7 + 1] = 0x5100;
+        c.bus.system_ram[b7 + 2] = 0x3800;
+        c.bus.system_ram[b7 + 3] = 0x1000;
+
+        // MOB 0: single-res (bit 6 clear) + bit 14 ($4000) set -> card 60 only (must NOT overwrite
+        // card 61), PRIO must be clear (bit 5 is 0).
+        let b0 = 0x011D;
+        c.bus.system_ram[b0] = 0x5802;
+        c.bus.system_ram[b0 + 1] = 0x5110;
+        c.bus.system_ram[b0 + 2] = 0x4000;
+        c.bus.system_ram[b0 + 3] = 0x2000;
+
+        c.run_frame(Input::default());
+
+        // Cards 48/49 must remain completely untouched.
+        assert!(c.bus.gram[48 * 8..50 * 8].iter().all(|&b| b == 0x3C));
+        // MOB 7 copied 16 bytes into cards 62/63 and set PRIO ($2000) + card 62 ($01F0) + fg 6.
+        assert!(c.bus.gram[62 * 8..64 * 8].iter().all(|&b| b == 0xAA));
+        assert_eq!(c.bus.stic.regs[16 + 7], 0x29F6);
+        // MOB 0 copied only 8 bytes into card 60 without clobbering card 61, and PRIO is clear.
+        assert!(c.bus.gram[60 * 8..61 * 8].iter().all(|&b| b == 0x55));
+        assert!(c.bus.gram[61 * 8..62 * 8].iter().all(|&b| b == 0x77));
+        assert_eq!(c.bus.stic.regs[16], 0x09E2);
     }
 }

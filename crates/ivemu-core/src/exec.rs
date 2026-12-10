@@ -170,6 +170,21 @@ pub struct CartHeader {
     pub color_stack: [u8; 4],
     /// `$5013`: Initial border color (`0..=15`, written to STIC `$002C`).
     pub border_color: u8,
+    /// `$5014`–`$501B`: MOB `0..7` GRAM byte offsets (`card * 8`, `0x000..=0x1F8`).
+    pub mob_gram_offsets: [u16; 8],
+}
+
+impl CartHeader {
+    /// Returns the GRAM card index (`0..=63`) assigned to MOB `m` by cartridge header
+    /// `$5014..=$501B`, falling back to the standard descending double-res layout `62 - m * 2`
+    /// when all 8 header slots are zero (e.g., minimal synthetic test headers).
+    pub fn mob_gram_card(&self, m: usize) -> usize {
+        if self.mob_gram_offsets.iter().any(|&w| w != 0) {
+            usize::from((self.mob_gram_offsets[m] >> 3) & 0x3F)
+        } else {
+            62 - m * 2
+        }
+    }
 }
 
 /// Runtime state of our open-source EXEC replacement.
@@ -395,6 +410,16 @@ pub fn parse_header_at(mut read: impl FnMut(u16) -> u16, base: u16) -> CartHeade
             (read(base.wrapping_add(0x12)) & 0x0F) as u8,
         ],
         border_color: (read(base.wrapping_add(0x13)) & 0x0F) as u8,
+        mob_gram_offsets: [
+            read(base.wrapping_add(0x14)) & 0x03FF,
+            read(base.wrapping_add(0x15)) & 0x03FF,
+            read(base.wrapping_add(0x16)) & 0x03FF,
+            read(base.wrapping_add(0x17)) & 0x03FF,
+            read(base.wrapping_add(0x18)) & 0x03FF,
+            read(base.wrapping_add(0x19)) & 0x03FF,
+            read(base.wrapping_add(0x1A)) & 0x03FF,
+            read(base.wrapping_add(0x1B)) & 0x03FF,
+        ],
     }
 }
 
