@@ -383,7 +383,10 @@ impl Stic {
             let xflip = (yreg & 0x0400) != 0;
             let yflip = (yreg & 0x0800) != 0;
 
-            let mut y_scale_half: i32 = if yres { 1 } else { 2 };
+            // AY-3-8900 MOB vertical sizing: base row height is 1 half-line (0.5 BACKTAB card
+            // rows); YSIZE2 doubles to 2 half-lines (normal 1x BACKTAB height for 8-row cards),
+            // YSIZE4 quadruples to 4 half-lines, and YRES selects 16 source rows instead of 8.
+            let mut y_scale_half: i32 = 1;
             if ysize2 {
                 y_scale_half *= 2;
             }
@@ -605,5 +608,48 @@ mod tests {
         // Top-left active pixel should be Red (MOB 0 on top of background).
         let px = (BORDER_Y_OUT * WIDTH + BORDER_X_OUT) * 4;
         assert_eq!(&stic.framebuffer()[px..px + 4], &palette::rgba(2));
+    }
+
+    #[test]
+    fn mob_vertical_sizing_uses_half_line_base_for_ysize2_and_yres() {
+        let mut stic = Stic::new(Region::Ntsc);
+        let grom = build_grom();
+        let mut gram = [0u8; 512];
+        // GRAM card 40: bottom 4 rows lit (like Centipede's player ship).
+        gram[40 * 8 + 4..40 * 8 + 8].fill(0xFF);
+        let backtab = [0u16; 240];
+
+        stic.start_vblank();
+        stic.write(0x20, 0, true);
+        let _ = stic.read(0x21, true);
+        stic.write(0x28, 0, true);
+        stic.write(0x2C, 0, true);
+
+        // MOB 0: Y=8 (py=0), YRES=0, YSIZE2=0 -> 8 half-lines tall (py 0..8), Red (2).
+        stic.write(0, 8 | 0x0300, true);
+        stic.write(8, 8, true);
+        stic.write(16, (95 << 3) | 2, true);
+
+        // MOB 6: X=80, Y=96 (py=176), YRES=0, YSIZE2=1 -> 16 half-lines tall (py 176..192),
+        // GRAM card 40 (lit rows 4..7 land at py 184..191, inside active display with no border
+        // collision).
+        stic.write(6, 0x0350, true);
+        stic.write(8 + 6, 0x0160, true);
+        stic.write(16 + 6, 0x0800 | (40 << 3) | 6, true);
+
+        stic.end_vblank();
+        stic.render_frame(&backtab, &grom, &gram);
+
+        // MOB 0 ends at py = 7 (half-height = 8 half-lines), so py = 8 is black background.
+        let p_in = ((BORDER_Y_OUT + 7) * WIDTH + BORDER_X_OUT) * 4;
+        let p_out = ((BORDER_Y_OUT + 8) * WIDTH + BORDER_X_OUT) * 4;
+        assert_eq!(&stic.framebuffer()[p_in..p_in + 4], &palette::rgba(2));
+        assert_eq!(&stic.framebuffer()[p_out..p_out + 4], &palette::rgba(0));
+
+        // MOB 6 is visible on row 11 (py = 184..191) and does NOT clip into the bottom border.
+        let ship_x = BORDER_X_OUT + (80 - 8) * 2;
+        let p_ship = ((BORDER_Y_OUT + 188) * WIDTH + ship_x) * 4;
+        assert_eq!(&stic.framebuffer()[p_ship..p_ship + 4], &palette::rgba(6));
+        assert_eq!(stic.regs[0x18 + 6] & 0x0200, 0, "MOB6 should not hit bottom border");
     }
 }
