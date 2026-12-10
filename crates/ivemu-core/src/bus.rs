@@ -2805,6 +2805,18 @@ impl Bus {
             } else {
                 0
             };
+
+            // Procedural single-card GRAM generator (`has_ext` and `ext & 7 != 0`):
+            // - `ext & 7 == 4`: 4x4 double-pixel bitmap (16 bits across cmd[9..1] and ext[9..3])
+            // - `ext & 1 == 1`: 14-bit diagonal/horizontal/vertical chain-code curve/fill
+            // - `ext & 3 == 2`: 10-bit horizontal/up/down chain-code curve/fill (mode 2 = rot90 CCW)
+            if has_ext && (ext & 0x0007) != 0 {
+                let card = build_exec_procedural_gram_card(cmd, ext);
+                self.gram[dst * 8..dst * 8 + 8].copy_from_slice(&card);
+                dst += 1;
+                continue;
+            }
+
             let cnt = if has_ext { 1 + usize::from((ext >> 7) & 7) } else { 1 };
             let invert = (cmd & 0x0080) != 0;
             let yflip = (cmd & 0x0100) != 0;
@@ -2833,6 +2845,14 @@ impl Bus {
                             & 0xFF) as u8;
                     }
                 }
+                if yflip {
+                    card.reverse();
+                }
+                if xflip {
+                    for b in &mut card {
+                        *b = b.reverse_bits();
+                    }
+                }
                 if rot90 {
                     let mut rot = [0u8; 8];
                     for (r, slot) in rot.iter_mut().enumerate() {
@@ -2845,14 +2865,6 @@ impl Bus {
                         *slot = out;
                     }
                     card = rot;
-                }
-                if yflip {
-                    card.reverse();
-                }
-                if xflip {
-                    for b in &mut card {
-                        *b = b.reverse_bits();
-                    }
                 }
                 if invert {
                     for b in &mut card {
@@ -3330,4 +3342,179 @@ impl Stateful for Bus {
         self.total_cycles.state(io);
         self.audio_accum.state(io);
     }
+}
+
+/// Builds a single 8x8 GRAM card for the EXEC `$5008` / `$1F35` procedural card modes
+/// (`cmd & 1 == 1` and `ext & 7 != 0`), derived from black-box input/output probing.
+///
+/// - `ext & 7 == 4`: 4x4 double-pixel bitmap (16 bits across `ext[9..3]` and `cmd[9..1]`).
+/// - `ext & 1 == 1`: 14-bit diagonal/horizontal/vertical Huffman chain-code curve (`ext[9..2]`
+///   followed by `cmd[6..1]`), with `cmd[9]` fill-left, `ext[1]` rot90 CW, `cmd[8]` rot180,
+///   and `cmd[7]` invert.
+/// - `ext & 3 == 2`: 10-bit horizontal/up/down Huffman chain-code curve (`ext[9..6]` followed
+///   by `cmd[6..1]`), start row from bit-reversed `ext[5..3]` (and `cmd[8]` when zero), with
+///   `cmd[9]` fill-up, `ext[2] == 0` (mode 2) rot90 CCW, and `cmd[7]` invert.
+fn build_exec_procedural_gram_card(cmd: u16, ext: u16) -> [u8; 8] {
+    let mut card = [0u8; 8];
+    let mode = ext & 0x0007;
+
+    if mode == 4 {
+        let bits: u16 = ((ext >> 3) << 9) | (cmd >> 1);
+        for pair in 0..4usize {
+            let nibble = (bits >> ((3 - pair) * 4)) & 0x000F;
+            let mut row = 0u8;
+            if (nibble & 0x01) != 0 {
+                row |= 0xC0;
+            }
+            if (nibble & 0x02) != 0 {
+                row |= 0x30;
+            }
+            if (nibble & 0x04) != 0 {
+                row |= 0x0C;
+            }
+            if (nibble & 0x08) != 0 {
+                row |= 0x03;
+            }
+            card[pair * 2] = row;
+            card[pair * 2 + 1] = row;
+        }
+        return card;
+    }
+
+    if (mode & 1) != 0 {
+        // 14-bit diagonal / horizontal / vertical chain code.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Dir {
+            Diag,
+            Horiz,
+            Vert,
+        }
+        let mut stream: u16 = ((ext & 0x03FC) << 4) | ((cmd >> 1) & 0x003F);
+        let next_bit = |s: &mut u16| -> u16 {
+            let b = (*s >> 13) & 1;
+            *s = (*s << 1) & 0x3FFF;
+            b
+        };
+        let rrc9 = |m: u8| -> u8 { if m == 0 { 0x80 } else { m >> 1 } };
+
+        let mut y: i8 = -1;
+        let mut mask: u8 = 0;
+        let mut dir = Dir::Diag;
+        for _ in 0..32 {
+            if next_bit(&mut stream) != 0 {
+                if dir == Dir::Diag {
+                    dir = if next_bit(&mut stream) == 0 { Dir::Horiz } else { Dir::Vert };
+                } else {
+                    dir = Dir::Diag;
+                }
+            }
+            match dir {
+                Dir::Diag => {
+                    mask = rrc9(mask);
+                    y += 1;
+                }
+                Dir::Horiz => {
+                    mask = rrc9(mask);
+                }
+                Dir::Vert => {
+                    y += 1;
+                }
+            }
+            if y >= 8 || (dir == Dir::Horiz && mask == 0 && stream == 0) {
+                break;
+            }
+            if y >= 0 && mask != 0 {
+                card[y as usize] ^= mask;
+            }
+        }
+
+        if (cmd & 0x0200) != 0 {
+            for row in &mut card {
+                if *row != 0 {
+                    let lsb = *row & row.wrapping_neg();
+                    *row |= !(lsb.wrapping_sub(1));
+                }
+            }
+        }
+        if (ext & 0x0002) != 0 {
+            let mut rot = [0u8; 8];
+            for (r, slot) in rot.iter_mut().enumerate() {
+                let mut out = 0u8;
+                for (c, &src_row) in card.iter().enumerate() {
+                    if ((src_row >> (7 - r)) & 1) != 0 {
+                        out |= 1 << c;
+                    }
+                }
+                *slot = out;
+            }
+            card = rot;
+        }
+        if (cmd & 0x0100) != 0 {
+            card.reverse();
+            for b in &mut card {
+                *b = b.reverse_bits();
+            }
+        }
+        if (cmd & 0x0080) != 0 {
+            for b in &mut card {
+                *b = !*b;
+            }
+        }
+        return card;
+    }
+
+    // Modes 2 and 6 (`ext & 3 == 2`): 10-bit horizontal / up / down chain code.
+    let n = (((ext >> 3) & 1) << 2) | (((ext >> 4) & 1) << 1) | ((ext >> 5) & 1);
+    let mut y: u8 = if n == 0 { if (cmd & 0x0100) != 0 { 7 } else { 8 } } else { (n - 1) as u8 };
+    let mut stream: u16 = (ext & 0x03C0) | ((cmd >> 1) & 0x003F);
+    let next_bit = |s: &mut u16| -> u16 {
+        let b = (*s >> 9) & 1;
+        *s = (*s << 1) & 0x03FF;
+        b
+    };
+    let mut dy: i8 = 0;
+    let fill = (cmd & 0x0200) != 0;
+    for step in 0..8usize {
+        let mask = 1u8 << step;
+        if step > 0 {
+            if next_bit(&mut stream) != 0 {
+                if dy == 0 {
+                    dy = if next_bit(&mut stream) == 0 { -1 } else { 1 };
+                } else {
+                    dy = 0;
+                }
+            }
+            y = (y as i8 + dy).rem_euclid(9) as u8;
+        }
+        if y < 8 {
+            if fill {
+                for row in &mut card[..=usize::from(y)] {
+                    *row |= mask;
+                }
+            } else {
+                card[usize::from(y)] |= mask;
+            }
+        }
+    }
+
+    if (ext & 0x0004) == 0 {
+        // Mode 2: 90-degree counter-clockwise rotation `(x, y) -> (y, 7 - x)`.
+        let mut rot = [0u8; 8];
+        for (r, slot) in rot.iter_mut().enumerate() {
+            let mut out = 0u8;
+            for (c, &src_row) in card.iter().enumerate() {
+                if ((src_row >> r) & 1) != 0 {
+                    out |= 0x80 >> c;
+                }
+            }
+            *slot = out;
+        }
+        card = rot;
+    }
+    if (cmd & 0x0080) != 0 {
+        for b in &mut card {
+            *b = !*b;
+        }
+    }
+    card
 }

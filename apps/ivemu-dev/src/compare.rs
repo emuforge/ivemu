@@ -2268,6 +2268,119 @@ pub fn cmd_fw_grom(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Black-box boundary probe of EXEC's `$5008` GRAM card-builder on a synthetic cartridge:
+/// passes `(w0, w1)` pairs into real EXEC and prints the resulting GRAM cards.
+pub fn cmd_fw_probe_gram(args: &[String]) -> ExitCode {
+    let mut fw_path: Option<PathBuf> = None;
+    let mut grom_path: Option<PathBuf> = None;
+    let mut pairs: Vec<(u16, u16)> = Vec::new();
+    let mut zero_grom = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--firmware" => {
+                i += 1;
+                fw_path = args.get(i).map(PathBuf::from);
+            }
+            "--grom" => {
+                i += 1;
+                grom_path = args.get(i).map(PathBuf::from);
+            }
+            "--zero-grom" => {
+                zero_grom = true;
+            }
+            s if s.contains(':') => {
+                if let Some((a, b)) = s.split_once(':')
+                    && let (Ok(w0), Ok(w1)) =
+                        (u16::from_str_radix(a, 16), u16::from_str_radix(b, 16))
+                {
+                    pairs.push((w0, w1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(fw_path) = fw_path else {
+        eprintln!(
+            "usage: ivemu-dev fw-probe-gram --firmware <exec.bin> [--grom <grom.bin>] [--zero-grom] w0:w1 ..."
+        );
+        return ExitCode::FAILURE;
+    };
+    let exec_rom = match load_exec_rom(&fw_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let grom = if zero_grom {
+        Some(Box::new([0u8; 2048]))
+    } else if let Some(p) = grom_path {
+        match load_grom(&p) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    for &(w0, w1) in &pairs {
+        let mut words = vec![0u16; 4096];
+        // Header: start=$5040, bg_pic=$5200, gram_tbl=$5100, title=$5030, flags=$0080 (post-title hook skips title)
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50;
+        words[0x0006] = 0x00;
+        words[0x0007] = 0x52;
+        words[0x0008] = 0x00;
+        words[0x0009] = 0x51;
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0030] = 82;
+        words[0x0031] = 0; // NUL title
+        // Post-title hook at $5032: ADDI #3, R5; JR R5 (skip title screen)
+        words[0x0032] = 0x02FD;
+        words[0x0033] = 0x0003;
+        words[0x0034] = 0x00AF;
+        // MAIN at $5040: JR R5
+        words[0x0040] = 0x00AF;
+        // Distinct bg_pic cards at $5200: card k has rows [(k+1)<<4 | row]
+        for k in 0..32usize {
+            for r in 0..8usize {
+                words[0x0200 + k * 8 + r] = (((k + 1) << 4) | r) as u16;
+            }
+        }
+        // $5100 GRAM table: count = 4 cards, then w0, w1, then sentinel bg card 0 (`000`) x3
+        words[0x0100] = 4;
+        words[0x0101] = w0;
+        words[0x0102] = w1;
+        words[0x0103] = 0x0000;
+        words[0x0104] = 0x0000;
+        words[0x0105] = 0x0000;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.bus.install_external_firmware(exec_rom.clone(), grom.clone());
+        c.reset();
+        for _ in 0..40 {
+            c.run_frame(Input::default());
+        }
+        let hex = |slice: &[u8]| slice.iter().map(|b| format!("{b:02X}")).collect::<String>();
+        println!(
+            "w0={w0:03X} w1={w1:03X} | c0={} c1={} c2={} c3={}",
+            hex(&c.bus.gram[0..8]),
+            hex(&c.bus.gram[8..16]),
+            hex(&c.bus.gram[16..24]),
+            hex(&c.bus.gram[24..32]),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(&kind);

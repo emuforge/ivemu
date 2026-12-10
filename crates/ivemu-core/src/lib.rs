@@ -1610,4 +1610,67 @@ mod tests {
         assert_eq!(c.cpu.pc(), 0x5080);
         assert_eq!(&c.bus.gram[0..8], &[0x55; 8]);
     }
+
+    #[test]
+    fn exec_5008_procedural_gram_modes_and_flip_rot90_order() {
+        let mut words = vec![0u16; 4096];
+        words[0x0004] = 0x80;
+        words[0x0005] = 0x50;
+        words[0x0006] = 0x00;
+        words[0x0007] = 0x52; // bg_pic_base = $5200
+        words[0x000A] = 0x70;
+        words[0x000B] = 0x50;
+        words[0x0070] = 82;
+        words[0x0080] = 0x00AF;
+
+        // Asymmetric 'L' bitmap at bg_pic_base[0] ($5200..$5207) to test xflip-before-rot90.
+        let l_card: [u8; 8] = [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00];
+        for (i, &b) in l_card.iter().enumerate() {
+            words[0x0200 + i] = u16::from(b);
+        }
+
+        // GRAM descriptor table at $5100 (11 cards).
+        let table: &[(u16, u16)] = &[
+            (0x03FF, 0x03FC), // 0: mode 4 all-ones 4x4 double-pixel bitmap
+            (0x002F, 0x00FD), // 1: mode 1 14-bit chain code
+            (0x0051, 0x03B9), // 2: mode 1 leading vertical step
+            (0x0231, 0x035F), // 3: mode 1 fill + rot90 CW
+            (0x0331, 0x035F), // 4: mode 1 fill + rot90 CW + rot180
+            (0x0081, 0x0001), // 5: mode 1 invert
+            (0x0059, 0x014E), // 6: mode 6 10-bit curve
+            (0x0259, 0x014E), // 7: mode 6 fill-up
+            (0x0259, 0x014A), // 8: mode 2 fill-up + rot90 CCW
+            (0x037B, 0x0146), // 9: mode 6 start_y=7 (w0[8]) + fill-up
+            (0x0201, 0x0008), // 10: mode 0 bg_pic[0] with xflip + rot90 CW (xflip before rot90)
+        ];
+        words[0x0100] = table.len() as u16;
+        for (i, &(w0, w1)) in table.iter().enumerate() {
+            words[0x0101 + i * 2] = w0;
+            words[0x0102 + i * 2] = w1;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.cpu.r[4] = 0x5080;
+        c.cpu.r[5] = 0x5100;
+        c.cpu.set_pc(0x1F35);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+
+        let expected: [[u8; 8]; 11] = [
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            [0x80, 0x40, 0x40, 0x20, 0x20, 0x10, 0x0C, 0x02],
+            [0x00, 0x80, 0x40, 0x40, 0x20, 0x18, 0x04, 0x02],
+            [0xFC, 0xF8, 0xE0, 0xC0, 0x00, 0x00, 0x00, 0x00],
+            [0x00, 0x00, 0x00, 0x00, 0x03, 0x07, 0x1F, 0x3F],
+            [0x7F, 0xBF, 0xDF, 0xEF, 0xF7, 0xFB, 0xFD, 0xFE],
+            [0x40, 0x30, 0x0C, 0x03, 0x00, 0x00, 0x00, 0x00],
+            [0x7F, 0x3F, 0x0F, 0x03, 0x00, 0x00, 0x00, 0x00],
+            [0xF0, 0xF0, 0xE0, 0xE0, 0xC0, 0xC0, 0x80, 0x00],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x33],
+            [0x00, 0x40, 0x40, 0x40, 0x40, 0x7F, 0x7F, 0x00],
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(&c.bus.gram[i * 8..i * 8 + 8], want, "GRAM card {i} mismatch");
+        }
+    }
 }

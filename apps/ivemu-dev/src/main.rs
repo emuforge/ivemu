@@ -44,6 +44,8 @@ fn main() -> ExitCode {
         "fw-grom" => compare::cmd_fw_grom(&args[1..]),
         #[cfg(feature = "firmware")]
         "fw-snap" => compare::cmd_fw_snap(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "fw-probe-gram" => compare::cmd_fw_probe_gram(&args[1..]),
         _ => {
             usage();
             ExitCode::FAILURE

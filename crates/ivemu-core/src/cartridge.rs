@@ -299,7 +299,12 @@ impl Cartridge {
                 let is_narrow = upper.contains('8');
                 let p0 = ((lo >> 8) as usize).min(255);
                 let p1 = ((hi >> 8) as usize).min(255);
-                for attr in &mut cart.attrs[p0..=p1] {
+                for page in p0..=p1 {
+                    if is_ram && !cart.attrs[page].readable {
+                        let base = page * 256;
+                        cart.mem[base..base + 256].fill(0);
+                    }
+                    let attr = &mut cart.attrs[page];
                     attr.readable = true;
                     attr.writable = is_ram;
                     attr.narrow8 = is_narrow;
@@ -467,11 +472,18 @@ impl Cartridge {
         }
 
         // Standard Mattel / INTV cartridges that do not map ROM at $8800-$8FFF may use 2 KB of
-        // 8-bit cartridge RAM there (USCF Chess, Super Pro series, Triple Challenge) or 1 KB at
-        // $D000-$D3FF when $D000 is unmapped (some 8K/ECS carts). Wait: enabling $8800-$8FFF RAM
-        // only when unmapped by ROM never conflicts with EXEC/STIC/GROM/GRAM/ECS/ROM!
+        // 8-bit cartridge RAM there (Super Pro series, ECS carts), and Mattel Chess-PCB cartridges
+        // (USCF Chess, Triple Challenge, Slap Shot) use 1 KB of 8-bit RAM at $D000-$D3FF when
+        // $D000 is unmapped by ROM. Zero-initialize mapped RAM so power-on reads return $00.
         if !cart.attrs[0x88].readable {
+            cart.mem[0x8800..0x9000].fill(0);
             for attr in &mut cart.attrs[0x88..=0x8F] {
+                *attr = PageAttr { readable: true, writable: true, narrow8: true, banked: false };
+            }
+        }
+        if !cart.attrs[0xD0].readable && references_addr_range(words, 0xD000, 0xD3FF) >= 2 {
+            cart.mem[0xD000..0xD400].fill(0);
+            for attr in &mut cart.attrs[0xD0..=0xD3] {
                 *attr = PageAttr { readable: true, writable: true, narrow8: true, banked: false };
             }
         }
@@ -749,6 +761,37 @@ fn score_layout(words: &[u16], segs: &[(usize, u16, usize)]) -> i64 {
     score
 }
 
+/// Counts structural CP1610 code references (`SDBD; MVII #imm16`, direct `MVO`, or direct `MVI`)
+/// targeting `[lo, hi]` across a raw cartridge ROM image.
+fn references_addr_range(words: &[u16], lo: u16, hi: u16) -> usize {
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i < words.len() {
+        let w0 = words[i] & 0x03FF;
+        if w0 == 0x0001
+            && i + 3 < words.len()
+            && (0x02B8..=0x02BF).contains(&(words[i + 1] & 0x03FF))
+        {
+            let ptr = (words[i + 2] & 0x00FF) | ((words[i + 3] & 0x00FF) << 8);
+            if (lo..=hi).contains(&ptr) {
+                hits += 1;
+            }
+            i += 4;
+        } else if ((0x0240..=0x0247).contains(&w0) || (0x0280..=0x0287).contains(&w0))
+            && i + 1 < words.len()
+        {
+            let addr = words[i + 1];
+            if (lo..=hi).contains(&addr) {
+                hits += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +880,30 @@ mod tests {
         let mattel12_cart = Cartridge::load(&mattel12_bytes).unwrap();
         assert!(mattel12_cart.is_mapped(0xD000));
         assert!(!mattel12_cart.is_mapped(0x7000));
+    }
+
+    #[test]
+    fn pcb_inference_maps_zeroed_8800_and_d000_cart_ram() {
+        // Plain 8K cart without $D000 references gets zero-initialized $8800 RAM, not $D000 RAM.
+        let plain = vec![0u16; 8192];
+        let plain_bytes: Vec<u8> = plain.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let plain_cart = Cartridge::load(&plain_bytes).unwrap();
+        assert_eq!(plain_cart.read(0x8800), Some(0x0000));
+        assert_eq!(plain_cart.read(0xD000), None);
+
+        // 8K cart with direct MVO/MVI and SDBD MVII references to $D000-$D3FF gets 1 KB 8-bit RAM.
+        let mut chess = vec![0u16; 8192];
+        chess[0x0100] = 0x0240; // MVO R0, $D008
+        chess[0x0101] = 0xD008;
+        chess[0x0102] = 0x0001; // SDBD
+        chess[0x0103] = 0x02B9; // MVII #$D30D, R1
+        chess[0x0104] = 0x000D;
+        chess[0x0105] = 0x00D3;
+        let chess_bytes: Vec<u8> = chess.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut chess_cart = Cartridge::load(&chess_bytes).unwrap();
+        assert_eq!(chess_cart.read(0xD008), Some(0x0000));
+        chess_cart.write(0xD008, 0x125A);
+        assert_eq!(chess_cart.read(0xD008), Some(0x005A));
+        assert_eq!(chess_cart.read(0xD400), None);
     }
 }

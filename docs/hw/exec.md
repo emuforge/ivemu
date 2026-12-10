@@ -126,16 +126,24 @@ by `$5008` (executed automatically on game start) or called at runtime via `JSRD
 - Word 0 holds the total card count `N` (`0..=64`) to write into `GRAM[0..N]`.
 - Each subsequent entry is either 1 word (`cmd & 1 == 0`) or 2 words (`cmd & 1 == 1`, followed by
   `ext`):
-  - `idx = (cmd >> 1) & 0x3F`: 6-bit card index in the selected source bank.
-  - `invert = (cmd & 0x0080) != 0`: bitwise NOT (`^ 0xFF`) of all 8 rows.
-  - `yflip = (cmd & 0x0100) != 0`: vertical row reversal.
-  - `xflip = (cmd & 0x0200) != 0`: horizontal bit reversal.
-  - When `cmd & 1 != 0`, `ext` supplies:
-    - `count = 1 + ((ext >> 7) & 7)`: consecutive source cards to transform and emit.
-    - `rot90 = (ext & 0x0008) != 0`: 90-degree clockwise 8x8 bit-matrix rotation.
-    - Source selection: `ext & 0x0010` reads from GROM bank `(ext >> 5) & 3` (cards `0..64`,
-      `64..128`, `128..192`, `192..256`); `ext & 0x0040` reads from already-built GRAM; otherwise
-      reads from the cartridge's `$5006` bitmap pool (`bg_pic_base`).
+  - **Copy mode (`cmd & 1 == 0`, or `cmd & 1 == 1` with `ext & 7 == 0`):**
+    - `idx = (cmd >> 1) & 0x3F`: 6-bit card index in the selected source bank.
+    - `invert = (cmd & 0x0080) != 0`: bitwise NOT (`^ 0xFF`) of all 8 rows.
+    - `yflip = (cmd & 0x0100) != 0`: vertical row reversal.
+    - `xflip = (cmd & 0x0200) != 0`: horizontal bit reversal.
+    - When `cmd & 1 != 0`, `ext` supplies `count = 1 + ((ext >> 7) & 7)` consecutive source cards,
+      `rot90 = (ext & 0x0008) != 0` (90-degree clockwise 8x8 rotation applied *after* `yflip` and
+      `xflip`), and source selection (`ext & 0x0010` = GROM bank `(ext >> 5) & 3`, `ext & 0x0040` =
+      already-built GRAM, otherwise the cartridge's `$5006` `bg_pic_base` pool).
+  - **Procedural single-card modes (`cmd & 1 == 1` and `ext & 7 != 0`, always emitting 1 card):**
+    - `ext & 7 == 4`: 4x4 double-pixel bitmap unpacked from 16 bits across `ext[9..3]` and
+      `cmd[9..1]` into four 2-row-tall 2x2-block pairs.
+    - `ext & 1 == 1` (modes `1, 3, 5, 7`): 14-bit diagonal/horizontal/vertical Huffman chain-code
+      curve (`ext[9..2]` followed by `cmd[6..1]`), with `cmd[9]` fill-left, `ext[1]` rot90 CW,
+      `cmd[8]` rot180, and `cmd[7]` invert.
+    - `ext & 3 == 2` (modes `2, 6`): 10-bit horizontal/up/down Huffman chain-code curve (`ext[9..6]`
+      followed by `cmd[6..1]`) with starting row from bit-reversed `ext[5..3]` (or `cmd[8]` when
+      zero), `cmd[9]` fill-up, `ext[2] == 0` (mode 2) rot90 CCW, and `cmd[7]` invert.
 
 ### 3. Live 15-bit `$5002` process scheduler
 
@@ -240,8 +248,9 @@ Our built-in GROM (`$3000` to `$37FF`, 2048 bytes) is authored entirely in Rust 
 - **Cards `96` to `255`:** geometric lines, corners, boxes, slopes, half-blocks, borders, and
   standard tile shapes drawn from scratch according to documented STIC/GROM tile roles and checked
   against how cartridges tile BACKTAB rows and columns (such as Beamrider's hangar wall slopes in
-  cards `108` to `115`, diagonal/half-block connectors in `164`, `188` to `195`, `200` to `203`,
-  and `206` to `208`). No pixel data is ever copied from Mattel's GROM.
+  cards `108` to `115`, gentle 1:4 / 1:3 / 1:2 diagonal slopes in `166` to `183` used by
+  Astrosmash, World Championship Baseball, NASL Soccer, and TRON Deadly Discs, half-blocks and bars
+  in `164`, `188` to `203`, and `206` to `208`). No pixel data is ever copied from Mattel's GROM.
 
 ## Implemented EXEC entry points
 
