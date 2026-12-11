@@ -2337,7 +2337,14 @@ impl Bus {
     fn exec_boot_header(&mut self, cpu: &mut Cp1610, hdr_base: u16) {
         self.system_ram[0x00F0] = hdr_base.wrapping_add(0x14);
         self.scratch_ram[0x02] = 0x03;
-        self.scratch_ram[0x1A] = 0x00;
+        // Default EXEC motion/boundary scratchpad parameters ($0115..=$011A), verified across
+        // Astrosmash, Shark! Shark!, Space Armada, Bump 'n' Jump, Frog Bog, and Buzz Bombers.
+        self.scratch_ram[0x15] = 0x0C; // Velocity scale (default << 3)
+        self.scratch_ram[0x16] = 0xA0; // Inner X max (160)
+        self.scratch_ram[0x17] = 0x08; // Inner X min (8)
+        self.scratch_ram[0x18] = 0x60; // Inner Y max (96)
+        self.scratch_ram[0x19] = 0x08; // Inner Y min (8)
+        self.scratch_ram[0x1A] = 0x00; // Linked MOB mask
         self.exec_state.frame_count = 0;
         self.exec_state.pending_input = None;
         self.exec_state.pending_obj_cb_len = 0;
@@ -2918,6 +2925,27 @@ impl Bus {
         }
     }
 
+    /// Maps EXEC scratchpad velocity scale byte `$0115` to the left-shift applied to signed 8-bit
+    /// velocity components `(vx, vy)` when adding to 8.8 fixed-point positions `(X, Y)`.
+    ///
+    /// Boundary-verified across PGA Golf (`$00` -> `<< 2`), Space Armada & Frog Bog (`$02` ->
+    /// `<< 4`), Space Spartans (`$04` -> `<< 6`), Sub Hunt & Sea Battle (`$09` -> `<< 1`), Shark!
+    /// Shark! & Bump 'n' Jump (`$0C` default -> `<< 3`), Astrosmash (`$0E` -> `<< 5`), and Buzz
+    /// Bombers (`$10` -> `<< 7`).
+    fn exec_velocity_shift(scale: u8) -> u32 {
+        match scale {
+            0x00 => 2,
+            0x02 => 4,
+            0x04 => 6,
+            0x06 => 8,
+            0x09 => 1,
+            0x0C => 3,
+            0x0E => 5,
+            0x10 => 7,
+            _ => 3,
+        }
+    }
+
     /// Syncs active EXEC 8-word object records (`$031D..=$035C`) into STIC MOB registers
     /// (`$0000..=$0017`) and loads 16-row GRAM sprites from `$5000` (`mob_pic_base`) via each
     /// object's `+1` descriptor during VBlank.
@@ -2948,20 +2976,85 @@ impl Bus {
             }
             let vel = self.system_ram[base + 4];
             let use_exec_gram = has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
-            // Step packed `(vx_i8 << 8 | vy_i8)` velocity and `[base + 6]` step/timer countdowns
-            // on EXEC's 20 Hz tick for active objects (`desc != 0`), including invisible timer
-            // objects whose `(x_fp, y_fp)` are zero (e.g. Shark! Shark! OBJ6). When `[base + 6]`
-            // decrements to `0`, fire `desc + 2` without clobbering `[base + 4]` or `[base + 7]`
-            // (games such as Bump 'n' Jump and Q*bert store private state in `[base + 7]`, and
-            // callbacks reload `[base + 6]` via `$031B` or clear `[base + 4]` themselves).
+            // Step packed `(vx_i8 << 8 | vy_i8)` velocity (scaled by `$0115`, skipped when `[base+0]`
+            // bit 15 is set) with software coordinate border checks (`$0116..=$0119` or outer
+            // `0..$A8`/`0..$68` selected by `[desc+0]` bits 8 and 9, dispatching `desc+0` with
+            // `R2 = edge 0..3` and `R3 = out-of-bounds coord`) and `[base + 6]` step/timer
+            // countdowns on EXEC's 20 Hz tick for active objects (`desc != 0`), including invisible
+            // timer objects whose `(x_fp, y_fp)` are zero (e.g. Shark! Shark! OBJ6). When
+            // `[base + 6]` decrements to `0`, fire `desc + 2` without clobbering `[base + 4]` or
+            // `[base + 7]` (games such as Bump 'n' Jump and Q*bert store private state in
+            // `[base + 7]`, and callbacks reload `[base + 6]` via `$031B` or clear `[base + 4]`
+            // themselves).
             if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 {
-                if vel != 0 {
-                    let vx = i32::from((vel >> 8) as u8 as i8) << 3;
-                    let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
-                    x_fp = (i32::from(x_fp) + vx) as u16;
-                    y_fp = (i32::from(y_fp) + vy) as u16;
-                    self.system_ram[base + 2] = x_fp;
-                    self.system_ram[base + 3] = y_fp;
+                if (attr & 0x8000) == 0 && vel != 0 {
+                    let shift = Self::exec_velocity_shift(self.scratch_ram[0x15]);
+                    let dx = i32::from((vel >> 8) as u8 as i8) << shift;
+                    let dy = i32::from((vel & 0xFF) as u8 as i8) << shift;
+                    if use_exec_gram {
+                        let desc_w0 = self.read(desc) & 0x03FF;
+                        let bcb = exec::read_bidecle(|a| self.read(a), desc);
+                        let (x_min, x_max_excl) = if (desc_w0 & 0x0100) != 0 {
+                            (
+                                i32::from(self.scratch_ram[0x17]) << 8,
+                                (i32::from(self.scratch_ram[0x16]) + 1) << 8,
+                            )
+                        } else {
+                            (0, 0xA800)
+                        };
+                        let (y_min, y_max_excl) = if (desc_w0 & 0x0200) != 0 {
+                            (
+                                i32::from(self.scratch_ram[0x19]) << 8,
+                                (i32::from(self.scratch_ram[0x18]) + 1) << 8,
+                            )
+                        } else {
+                            (0, 0x6800)
+                        };
+                        let mut border_hit: Option<(u16, u16)> = None;
+                        if dx != 0 {
+                            let new_x = i32::from(x_fp) + dx;
+                            if dx > 0 && new_x >= x_max_excl {
+                                border_hit = Some((0, new_x as u16));
+                            } else if dx < 0 && new_x < x_min {
+                                border_hit = Some((1, new_x as u16));
+                            } else {
+                                x_fp = new_x as u16;
+                                self.system_ram[base + 2] = x_fp;
+                            }
+                        }
+                        if dy != 0 {
+                            let new_y = i32::from(y_fp) + dy;
+                            if dy > 0 && new_y >= y_max_excl {
+                                if border_hit.is_none() {
+                                    border_hit = Some((2, new_y as u16));
+                                }
+                            } else if dy < 0 && new_y < y_min {
+                                if border_hit.is_none() {
+                                    border_hit = Some((3, new_y as u16));
+                                }
+                            } else {
+                                y_fp = new_y as u16;
+                                self.system_ram[base + 3] = y_fp;
+                            }
+                        }
+                        if let Some((edge, coord)) = border_hit
+                            && bcb >= 0x4800
+                            && self.cartridge.is_mapped(bcb)
+                        {
+                            self.exec_state.push_pending_obj_cb((
+                                bcb,
+                                m as u16,
+                                0x031D + (m as u16) * 8,
+                                edge,
+                                coord,
+                            ));
+                        }
+                    } else {
+                        x_fp = (i32::from(x_fp) + dx) as u16;
+                        y_fp = (i32::from(y_fp) + dy) as u16;
+                        self.system_ram[base + 2] = x_fp;
+                        self.system_ram[base + 3] = y_fp;
+                    }
                 }
                 if (self.system_ram[base + 5] & 0x8000) != 0 {
                     // Preserve bits 14..0; note bit 15 is part of the 6-bit animation accumulator
@@ -3028,9 +3121,10 @@ impl Bus {
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
 
-                // Dispatch EXEC descriptor collision callbacks on EXEC's 20 Hz tick from STIC
-                // hardware collision latches (`$0018..=$001F`), then clear the latch:
-                // - Border collision (STIC bit 9, `$0200`): `desc + 0..1`
+                // Dispatch EXEC descriptor hardware collision callbacks on EXEC's 20 Hz tick from
+                // STIC hardware collision latches (`$0018..=$001F`), then clear the latch. (Screen
+                // boundary callbacks at `desc + 0` are software coordinate checks handled during
+                // velocity integration above, not STIC bit 9.)
                 // - `desc + 6` rule header: bit 0 (`1`) indicates a background-collision bidecle
                 //   (STIC bit 8, `$0100`) at `desc + 7..8`, followed by `(rule_val & !1) / 2`
                 //   MOB-to-MOB pairs starting at `desc + 9` (or `desc + 7` when bit 0 is `0`).
@@ -3042,18 +3136,6 @@ impl Bus {
                 if !via_bus && self.exec_state.sub_tick == 0 && use_exec_gram && x != 0 {
                     let coll = self.stic.regs[0x18 + m] & 0x03FF;
                     if coll != 0 {
-                        if (coll & 0x0200) != 0 {
-                            let bcb = exec::read_bidecle(|a| self.read(a), desc);
-                            if bcb >= 0x4800 && self.cartridge.is_mapped(bcb) {
-                                self.exec_state.push_pending_obj_cb((
-                                    bcb,
-                                    m as u16,
-                                    0x031D + (m as u16) * 8,
-                                    bcb,
-                                    9,
-                                ));
-                            }
-                        }
                         let rule_val = self.read(desc.wrapping_add(6));
                         if rule_val > 0 && rule_val <= 33 {
                             let has_bg = (rule_val & 1) != 0;

@@ -1708,6 +1708,15 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             print!(" {:03X}", ours.bus.peek(a) & 0x03FF);
         }
         println!();
+        print!("EXEC $0110..$011F real:");
+        for &b in &real.bus.scratch_ram[0x10..0x20] {
+            print!(" {b:02X}");
+        }
+        print!("\nEXEC $0110..$011F ours:");
+        for &b in &ours.bus.scratch_ram[0x10..0x20] {
+            print!(" {b:02X}");
+        }
+        println!();
         println!("\nEXEC object records ($031D..$035C): real vs ours:");
         for m in 0..8usize {
             let b = 0x011D + m * 8;

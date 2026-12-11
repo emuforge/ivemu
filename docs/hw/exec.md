@@ -192,15 +192,29 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
   - bit 6 (`$0040`) -> STIC Y `YRES` (`$0080`)
   - bit 5 (`$0020`) -> STIC A `PRIO` (`$2000`)
   - bit 4 (`$0010`) -> STIC A `FG[3]` (`$1000`), bits 2..0 -> STIC A `FG[2:0]`.
-- **Velocity, linked MOBs, `$031B`, and `[base + 6]` callbacks:** on each 20 Hz tick, active objects
-  (`desc != 0`, including invisible timer objects with `(X, Y) == (0, 0)`) step their 8.8 `(X, Y)`
-  positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`). Objects with their bit set in
-  `$011A` (`$16CF` / `$16D5`, such as Bump 'n' Jump's 3-layer player car and Armor Battle's 2-layer
-  tanks) inherit `(X, Y)` from `MOB m - 1`. Whenever `[base + 6] > 0`, EXEC decrements it by `1`;
-  when it reaches `0`, EXEC queues `desc + 2` without clobbering `[base + 4]` or `[base + 7]`
-  (games store private state in `[base + 7]` and either stop velocity or re-arm `[base + 6]` inside
-  their callback). Before invoking any object callback (`desc + 0`, `desc + 2`, or collision rules),
-  EXEC writes the active object's pointer (`$031D + m * 8`) into `$031B`.
+- **Velocity (`$0115`), software border limits (`$0116` to `$0119`), linked MOBs, `$031B`, and
+  `[base + 6]` callbacks:** on each 20 Hz tick, active objects (`desc != 0`, including invisible
+  timer objects with `(X, Y) == (0, 0)`) step their 8.8 `(X, Y)` positions by packed
+  `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`) whenever `[base + 0]` bit 15 (`$8000`, motion
+  hold) is clear. Velocity components are shifted left according to scratchpad `$0115` (initialized
+  to `$0C` at header boot: `$00 -> << 2`, `$02 -> << 4`, `$04 -> << 6`, `$06 -> << 8`,
+  `$09 -> << 1`, `$0C -> << 3`, `$0E -> << 5`, `$10 -> << 7`, boundary-verified against PGA Golf,
+  Space Armada, Frog Bog, Space Spartans, Sub Hunt, Sea Battle, Shark! Shark!, Bump 'n' Jump,
+  Astrosmash, and Buzz Bombers). Before storing each axis update, EXEC checks software bounds:
+  `[desc + 0]` bit 8 selects inner X bounds (`[$0117, $0116]`, default `[$08, $A0]`) when set or
+  outer off-screen bounds (`[$00, $A7]`) when clear; `[desc + 0]` bit 9 selects inner Y bounds
+  (`[$0119, $0118]`, default `[$08, $60]`) when set or outer off-screen bounds (`[$00, $67]`) when
+  clear. When motion would cross a limit, EXEC leaves that coordinate unchanged and, if the
+  descriptor has a mapped `desc + 0` border callback, queues it with `(R0 = m, R1 = obj_m,
+  R2 = edge, R3 = out_of_bounds_coord, R4 = cb, $031B = obj_m)` where `edge` is `0` (right), `1`
+  (left), `2` (bottom), or `3` (top) (boundary-verified against Astrosmash, Shark! Shark!, and Buzz
+  Bombers). Objects with their bit set in `$011A` (`$16CF` / `$16D5`, such as Bump 'n' Jump's
+  3-layer player car and Armor Battle's 2-layer tanks) inherit `(X, Y)` from `MOB m - 1`. Whenever
+  `[base + 6] > 0`, EXEC decrements it by `1`; when it reaches `0`, EXEC queues `desc + 2` without
+  clobbering `[base + 4]` or `[base + 7]` (games store private state in `[base + 7]` and either stop
+  velocity or re-arm `[base + 6]` inside their callback). Before invoking any object callback
+  (`desc + 0`, `desc + 2`, or collision rules), EXEC writes the active object's pointer
+  (`$031D + m * 8`) into `$031B`.
 - **Animation stepping (`[base + 5]`):** on each 20 Hz tick, active objects whose descriptor has
   `num_frames > 1` (`[desc + 4] & $0F`) and non-zero rate (`bits 9..4`) advance their 6-bit
   accumulator (`bits 15..10`) by `rate` (with `rate == $3F` advancing every tick and keeping
@@ -209,16 +223,14 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
 - **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
   animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
   the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.
-- **Hardware collision dispatch (`desc + 0` border, `desc + 6` bit 0 background, and MOB rules):**
-  on EXEC's 20 Hz tick, EXEC inspects each active interacting object's STIC collision latch
-  (`$0018 + m`), then clears the latch. When bit 9 (`$0200`, border collision) is set, EXEC
-  dispatches any mapped border callback at `desc + 0`. At `desc + 6`, bit 0 (`1`) indicates a
-  background-collision bidecle (STIC bit 8, `$0100`) at `desc + 7..8`, followed by
-  `(rule_val & !1) / 2` MOB-to-MOB pairs starting at `desc + 9` (or `desc + 7` when bit 0 is `0`).
-  Each MOB-to-MOB pair `(w_lo, w_hi)` encodes the 3-bit target MOB index (`0..7`) across
-  `bit2 = (w_lo >> 8) & 1`, `bit1 = (w_lo >> 9) & 1`, `bit0 = (w_hi >> 8) & 1` and the 16-bit
-  callback `(w_lo & $FF) | ((w_hi & $FF) << 8)`, dispatched with `(R0 = m, R1 = obj_m, R2 = desc,
-  R3 = target_bit, R4 = cb, $031B = obj_m)`.
+- **Hardware collision dispatch (`desc + 6` bit 0 background and MOB rules):** on EXEC's 20 Hz
+  tick, EXEC inspects each active interacting object's STIC collision latch (`$0018 + m`), then
+  clears the latch. At `desc + 6`, bit 0 (`1`) indicates a background-collision bidecle (STIC
+  bit 8, `$0100`) at `desc + 7..8`, followed by `(rule_val & !1) / 2` MOB-to-MOB pairs starting at
+  `desc + 9` (or `desc + 7` when bit 0 is `0`). Each MOB-to-MOB pair `(w_lo, w_hi)` encodes the
+  3-bit target MOB index (`0..7`) across `bit2 = (w_lo >> 8) & 1`, `bit1 = (w_lo >> 9) & 1`,
+  `bit0 = (w_hi >> 8) & 1` and the 16-bit callback `(w_lo & $FF) | ((w_hi & $FF) << 8)`, dispatched
+  with `(R0 = m, R1 = obj_m, R2 = desc, R3 = target_bit, R4 = cb, $031B = obj_m)`.
 
 ### 5. EXEC music and sound-effect engine (`exec_sound.rs`)
 

@@ -1063,10 +1063,10 @@ mod tests {
         words[0x0063] = 0x0165;
         words[0x0064] = 0x00AF; // JR R5
 
-        // $5100 EXEC object descriptor: border callback $5070 at desc+0, completion callback $5050
-        // at desc+2, 1 frame, pic 0, 1 collision rule (2 words) at desc+6 matching target MOB 1
-        // (`(0 << 1) | 1`) -> $5060.
-        words[0x0100] = 0x0070;
+        // $5100 EXEC object descriptor: inner X/Y border callback $5070 at desc+0 (`0x0370` sets
+        // bits 8 and 9 for `$0116..=$0119`), completion callback $5050 at desc+2, 1 frame, pic 0,
+        // 1 collision rule (2 words) at desc+6 matching target MOB 1 (`(0 << 1) | 1`) -> $5060.
+        words[0x0100] = 0x0370;
         words[0x0101] = 0x0050;
         words[0x0102] = 0x0050;
         words[0x0103] = 0x0050;
@@ -1076,10 +1076,10 @@ mod tests {
         words[0x0107] = 0x0060; // low byte of $5060, high bits = 0
         words[0x0108] = 0x0150; // high byte of $5060, high bits = 1 -> target_bit = 1
 
-        // $5070 border collision callback: store R0 into $0167, R3 (9) into $0168, return JR R5.
+        // $5070 border-limit callback: store R0 into $0167, R2 (edge 0..3) into $0168, return JR R5.
         words[0x0070] = 0x0240; // MVO R0, $0167
         words[0x0071] = 0x0167;
-        words[0x0072] = 0x0243; // MVO R3, $0168
+        words[0x0072] = 0x0242; // MVO R2, $0168
         words[0x0073] = 0x0168;
         words[0x0074] = 0x00AF; // JR R5
 
@@ -1114,21 +1114,33 @@ mod tests {
         assert_eq!(c.bus.system_ram[b + 5], 0x8200);
 
         // Simulate STIC collision latch on MOB 6 hitting MOB 1 (bit 1) AND border (bit 9).
+        // STIC bit 9 alone must NOT trigger `desc+0` while velocity is zero.
         c.bus.stic.regs[0x18 + 6] = (1 << 1) | 0x0200;
 
         for _ in 0..10 {
             c.run_frame(Input::default());
         }
-        // MOB collision ($5060), border collision ($5070), and timer completion ($5050) must fire.
+        // MOB collision ($5060) and timer completion ($5050) must fire; border callback ($5070)
+        // must remain silent for a stationary object.
         assert_eq!(c.bus.scratch_ram[0x64], 6);
         assert_eq!(c.bus.scratch_ram[0x65], 1);
-        assert_eq!(c.bus.scratch_ram[0x67], 6);
-        assert_eq!(c.bus.scratch_ram[0x68], 9);
+        assert_eq!(c.bus.scratch_ram[0x67], 0);
         assert_eq!(c.bus.scratch_ram[0x62], 6);
         assert_eq!(c.bus.scratch_ram[0x63], 0x4D); // low byte of $034D
         assert_eq!(c.bus.system_ram[0x011B], 0x034D); // $031B holds current EXEC object ptr
         assert_eq!(c.bus.system_ram[b + 6], 0); // [base+6] counts down to 0 and fires desc+2
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
+
+        // Move MOB 6 across the right X boundary ($0116 = $A0) -> software border callback fires
+        // with R0 = 6 and R2 = 0 (right edge), leaving X unchanged.
+        c.bus.system_ram[b + 2] = 0xA000;
+        c.bus.system_ram[b + 4] = 0x2000; // vx = +32 (<< 3 -> +$0100 -> $A100 >= $A100)
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x67], 6);
+        assert_eq!(c.bus.scratch_ram[0x68], 0);
+        assert_eq!(c.bus.system_ram[b + 2], 0xA000);
     }
 
     #[test]
@@ -1976,5 +1988,150 @@ mod tests {
         assert_eq!(c.bus.system_ram[0x011E], 0); // old MOB0 descriptor cleared
         assert_eq!(c.bus.scratch_ram[0x1A], 0); // linked MOB mask cleared
         assert_eq!(c.bus.stic.regs[0], 0); // leftover STIC MOB0 hidden
+    }
+
+    #[test]
+    fn exec_velocity_scale_0115_and_software_border_bounds_match_hardware() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52; // mob_pic_base = $5200
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50; // MAIN = $5040
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080; // post-title hook skips straight to MAIN
+        words[0x0030] = 81;
+        words[0x0031] = 0x0000;
+        words[0x0032] = 0x02B7; // PULR R7
+        words[0x0040] = 0x00AF; // MAIN: JR R5
+
+        // $5060 border callback: record R0 -> $0170, R2 (edge) -> $0171, R3 -> $0318, then return.
+        words[0x0060] = 0x0240; // MVO R0, $0170
+        words[0x0061] = 0x0170;
+        words[0x0062] = 0x0242; // MVO R2, $0171
+        words[0x0063] = 0x0171;
+        words[0x0064] = 0x0243; // MVO R3, $0318 (16-bit system RAM)
+        words[0x0065] = 0x0318;
+        words[0x0066] = 0x00AF; // JR R5
+
+        // $5100 descriptor: inner X & Y (`0x0360` -> bits 8 & 9 set), border_cb = $5060.
+        words[0x0100] = 0x0360;
+        words[0x0101] = 0x0050;
+        words[0x0104] = 0x0001;
+
+        // $5110 descriptor: outer X (`bit 8 = 0`), inner Y (`bit 9 = 1`), border_cb = $5060.
+        words[0x0110] = 0x0260;
+        words[0x0111] = 0x0050;
+        words[0x0114] = 0x0001;
+
+        // $5120 descriptor: inner X & Y (`0x0300`), border_cb = $0000 (clamped player object).
+        words[0x0120] = 0x0300;
+        words[0x0121] = 0x0000;
+        words[0x0124] = 0x0001;
+
+        for i in 0..16 {
+            words[0x0200 + i] = 0x00FF;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // Verify EXEC boot defaults in $0115..=$0119.
+        assert_eq!(&c.bus.scratch_ram[0x15..=0x19], &[0x0C, 0xA0, 0x08, 0x60, 0x08]);
+
+        // Astrosmash case: $0115 = $0E (<< 5), $0118 = $58, $0119 = $00.
+        // An enemy spawned at Y = $0000 with vy = +6 moves to $00C0 on one 20 Hz tick without
+        // triggering border_cb even if STIC border bit 9 is set.
+        c.bus.scratch_ram[0x15] = 0x0E;
+        c.bus.scratch_ram[0x18] = 0x58;
+        c.bus.scratch_ram[0x19] = 0x00;
+        let obj3 = 0x011D + 3 * 8;
+        c.bus.system_ram[obj3] = 0x588F;
+        c.bus.system_ram[obj3 + 1] = 0x5100;
+        c.bus.system_ram[obj3 + 2] = 0x2D00;
+        c.bus.system_ram[obj3 + 3] = 0x0000;
+        c.bus.system_ram[obj3 + 4] = 0x0006; // vy = +6 -> +$00C0 per tick under $0E (<< 5)
+        c.bus.stic.regs[0x18 + 3] = 0x0200;
+        c.bus.scratch_ram[0x02] = 1; // next VBlank hits sub_tick == 0
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 3], 0x00C0);
+        assert_eq!(c.bus.scratch_ram[0x70], 0); // border_cb must NOT fire on spawn
+
+        // Crossing bottom Y ($0118 = $58) fires border_cb with R2 = 2 and R3 = $5900, leaving Y.
+        c.bus.system_ram[obj3 + 3] = 0x5840;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 3], 0x5840);
+        assert_eq!(c.bus.scratch_ram[0x70], 3);
+        assert_eq!(c.bus.scratch_ram[0x71], 2);
+        assert_eq!(c.bus.system_ram[0x0118], 0x5900);
+
+        // Moving upward past Y_MIN = $00 (vy = -64 -> -$0800) fires R2 = 3, R3 = $FE00.
+        c.bus.system_ram[obj3 + 3] = 0x0600;
+        c.bus.system_ram[obj3 + 4] = 0x00C0;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 3], 0x0600);
+        assert_eq!(c.bus.scratch_ram[0x71], 3);
+        assert_eq!(c.bus.system_ram[0x0118], 0xFE00);
+
+        // Outer X mode (desc+0 bit 8 = 0, $0117 = $10, $0115 = $0C -> << 3): moving left past
+        // $1000 succeeds down to $0080, then triggers R2 = 1 with R3 = $FFC0 at < $0000.
+        c.bus.scratch_ram[0x15] = 0x0C;
+        c.bus.scratch_ram[0x17] = 0x10;
+        c.bus.system_ram[obj3 + 1] = 0x5110;
+        c.bus.system_ram[obj3 + 2] = 0x0B00;
+        c.bus.system_ram[obj3 + 3] = 0x2600;
+        c.bus.system_ram[obj3 + 4] = 0xE800; // vx = -24 -> -$00C0
+        c.bus.scratch_ram[0x70] = 0;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x0A40);
+        assert_eq!(c.bus.scratch_ram[0x70], 0);
+        c.bus.system_ram[obj3 + 2] = 0x0080;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x0080);
+        assert_eq!(c.bus.scratch_ram[0x70], 3);
+        assert_eq!(c.bus.scratch_ram[0x71], 1);
+        assert_eq!(c.bus.system_ram[0x0118], 0xFFC0);
+
+        // Bit 15 (`0x8000`) holds motion while still decrementing [base+6].
+        c.bus.system_ram[obj3] = 0x9A46;
+        c.bus.system_ram[obj3 + 2] = 0x2000;
+        c.bus.system_ram[obj3 + 4] = 0x0600;
+        c.bus.system_ram[obj3 + 6] = 0x0005;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x2000);
+        assert_eq!(c.bus.system_ram[obj3 + 6], 0x0004);
+
+        // border_cb == 0 clamps inner bounds ($0117 = $10) without firing a callback.
+        c.bus.system_ram[obj3] = 0x1A66;
+        c.bus.system_ram[obj3 + 1] = 0x5120;
+        c.bus.system_ram[obj3 + 2] = 0x11A0;
+        c.bus.system_ram[obj3 + 4] = 0xC600; // vx = -58 -> -$01D0 -> $0FD0 < $1000
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x11A0);
+
+        // Verify $0115 = $02 (<< 4), $0115 = $10 (<< 7), and $0115 = $09 (<< 1).
+        c.bus.system_ram[obj3 + 2] = 0x4000;
+        c.bus.system_ram[obj3 + 4] = 0x0600; // vx = +6
+        c.bus.scratch_ram[0x15] = 0x02;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x4060); // +6 << 4
+
+        c.bus.scratch_ram[0x15] = 0x10;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x4360); // +6 << 7 (+$0300)
+
+        c.bus.scratch_ram[0x15] = 0x09;
+        c.bus.scratch_ram[0x02] = 1;
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.system_ram[obj3 + 2], 0x436C); // +6 << 1 (+$000C)
     }
 }
