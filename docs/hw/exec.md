@@ -201,6 +201,11 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
   (games store private state in `[base + 7]` and either stop velocity or re-arm `[base + 6]` inside
   their callback). Before invoking any object callback (`desc + 0`, `desc + 2`, or collision rules),
   EXEC writes the active object's pointer (`$031D + m * 8`) into `$031B`.
+- **Animation stepping (`[base + 5]`):** on each 20 Hz tick, active objects whose descriptor has
+  `num_frames > 1` (`[desc + 4] & $0F`) and non-zero rate (`bits 9..4`) advance their 6-bit
+  accumulator (`bits 15..10`) by `rate` (with `rate == $3F` advancing every tick and keeping
+  `acc = 0`). Each 64-count overflow increments the current frame index (`bits 3..0`) modulo
+  `num_frames`, which EXEC also uses to select the GRAM sprite bitmap copied into the MOB's slot.
 - **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
   animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
   the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.

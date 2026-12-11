@@ -1206,6 +1206,60 @@ mod tests {
     }
 
     #[test]
+    fn exec_word5_animation_accumulator_steps_and_wraps_frames() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52; // mob_pic_base = $5200
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50; // MAIN = $5040
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0030] = 83;
+        words[0x0031] = 0x0000;
+        words[0x0032] = 0x02B7; // PULR R7 -> skip directly to MAIN
+        words[0x0040] = 0x00AF; // MAIN: JR R5
+
+        // $5100 descriptor: 7 frames, pic_idx = 0.
+        words[0x0104] = 7;
+        words[0x0105] = 0;
+        // $5110 descriptor: 2 frames, pic_idx = 0.
+        words[0x0114] = 2;
+        words[0x0115] = 0;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // Set up OBJ0 with 7-frame rate 0x1F (0x01F0) and OBJ1 with 2-frame max rate 0x3F (0x03F0).
+        c.bus.system_ram[0x011D] = 0x1847;
+        c.bus.system_ram[0x011E] = 0x5100;
+        c.bus.system_ram[0x011F] = 0x4000;
+        c.bus.system_ram[0x0120] = 0x4000;
+        c.bus.system_ram[0x0122] = 0x01F0;
+
+        c.bus.system_ram[0x0125] = 0x1847;
+        c.bus.system_ram[0x0126] = 0x5110;
+        c.bus.system_ram[0x0127] = 0x5000;
+        c.bus.system_ram[0x0128] = 0x4000;
+        c.bus.system_ram[0x012A] = 0x03F0;
+
+        // Align divider to step on the very next VBlank, then run 3 x 20 Hz ticks (9 frames).
+        c.bus.scratch_ram[0x02] = 1;
+        let mut obj0_seq = Vec::new();
+        let mut obj1_seq = Vec::new();
+        for f in 0..9 {
+            c.run_frame(Input::default());
+            if f % 3 == 0 {
+                obj0_seq.push(c.bus.system_ram[0x0122]);
+                obj1_seq.push(c.bus.system_ram[0x012A]);
+            }
+        }
+        assert_eq!(obj0_seq, vec![0x7DF0, 0xF9F0, 0x75F1]);
+        assert_eq!(obj1_seq, vec![0x03F1, 0x03F0, 0x03F1]);
+    }
+
+    #[test]
     fn exec_disc_release_dispatches_slot0_with_ffff() {
         let mut words = vec![0u16; 4096];
         words[0x0004] = 0x40;

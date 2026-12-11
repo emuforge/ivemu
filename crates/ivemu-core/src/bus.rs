@@ -2957,7 +2957,47 @@ impl Bus {
                     self.system_ram[base + 3] = y_fp;
                 }
                 if (self.system_ram[base + 5] & 0x8000) != 0 {
-                    self.system_ram[base + 5] &= !0x8000;
+                    // Preserve bits 14..0; note bit 15 is part of the 6-bit animation accumulator
+                    // (`bits 15..10`) stepped below whenever `rate != 0 && num_frames > 1`.
+                }
+                // Step EXEC `[base + 5]` animation accumulator (`bits 15..10`), rate (`bits 9..4`),
+                // and current frame index (`bits 3..0`) on EXEC's 20 Hz tick:
+                // - `rate == 0`: static frame (no advance).
+                // - `rate == 0x3F`: advance frame every 20 Hz tick (`acc = 0`).
+                // - `1..=0x3E`: `acc += rate`; on overflow (`>= 64`), `acc -= 64` and `frame += 1`
+                //   wrapping modulo `num_frames` (`[desc + 4] & 0x0F`).
+                // Boundary-verified bit-for-bit against Bump 'n' Jump (`01F0 -> 7DF0 -> F9F0 ->
+                // 75F1 ... -> 4DF6`, `03F0 -> 03F1`, `0300 -> C300 -> 8301`), Hard Hat, and
+                // Shark! Shark!.
+                if use_exec_gram {
+                    let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
+                    if num_frames > 1 {
+                        let w5 = self.system_ram[base + 5];
+                        let rate = (w5 >> 4) & 0x003F;
+                        if rate != 0 {
+                            let acc = (w5 >> 10) & 0x003F;
+                            let mut frame = w5 & 0x000F;
+                            let new_acc = if rate == 0x3F {
+                                frame += 1;
+                                if frame >= num_frames {
+                                    frame = 0;
+                                }
+                                0
+                            } else {
+                                let sum = acc + rate;
+                                if sum >= 64 {
+                                    frame += 1;
+                                    if frame >= num_frames {
+                                        frame = 0;
+                                    }
+                                    sum - 64
+                                } else {
+                                    sum
+                                }
+                            };
+                            self.system_ram[base + 5] = (new_acc << 10) | (rate << 4) | frame;
+                        }
+                    }
                 }
                 let steps = self.system_ram[base + 6];
                 if steps > 0 {
@@ -3056,9 +3096,9 @@ impl Bus {
                     let num_frames = self.read(desc.wrapping_add(4)) & 0x000F;
                     let pic_idx = self.read(desc.wrapping_add(5)) & 0x00FF;
                     let is_double_res = (attr & 0x0040) != 0;
+                    let cur_frame = self.system_ram[base + 5] & 0x000F;
                     let frame_off = if num_frames > 1 {
-                        ((self.exec_state.frame_count / 6) % u32::from(num_frames)) as u16
-                            * if is_double_res { 2 } else { 1 }
+                        (cur_frame % num_frames) * if is_double_res { 2 } else { 1 }
                     } else {
                         0
                     };
