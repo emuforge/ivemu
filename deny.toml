@@ -4,7 +4,7 @@
 # advisories are enforced.
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 # Dev-dependencies build the tests only and ship in nothing.
 exclude-dev = true
 

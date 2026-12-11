@@ -8,7 +8,7 @@ permissions:
 jobs:
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
-  # The Linux packages, Android app, Wasm core and universal macOS app, published as a pre-release for each commit to main.
+  # The Linux packages, Android app, Wasm core, universal macOS app and Windows x86-64 release, published as a pre-release for each commit to main.
   release:
     needs: emulator
     permissions:
@@ -18,5 +18,6 @@ jobs:
     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
     with:
       macos: true
+      windows: true
     # emuforge's key for the Android app, used only for a push to main.
     secrets: inherit
