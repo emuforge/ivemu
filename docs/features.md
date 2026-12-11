@@ -32,8 +32,8 @@ that every emuforge core has, and emulates the Intellivision's hardware. **State
 | STIC (AY-3-8900): Color Stack & FG/BG & Colored Squares, 20×12 BACKTAB, 8 MOBs, collisions, border extension | done |
 | Original 256-card 8×8 GROM and 64-card GRAM | done |
 | AY-3-8914 PSG via `forge-ym2149` (3 square channels, noise, 16-step envelope, controller I/O) | done |
-| Hand controllers: 16-direction disc, 3 side action buttons, 12-key keypad (2 ports) | done |
-| Built-in open-source EXEC replacement (no proprietary BIOS required) | in progress (boot, ISR wrapper, utility routines, and title screen done; full EXEC object/sound engine in progress) |
+| Hand controllers: 16-direction disc (D-pad + analog stick), 3 side action buttons, 12-key keypad + `L2`/`LT` on-screen gamepad keypad overlay (2 ports) | done |
+| Built-in open-source EXEC replacement (no proprietary BIOS required) | done (boot, ISR wrapper, `$5008`/`$1F35` GRAM builder, `$5002` scheduler, 8-object MOB motion/animation/collision engine, 12-TET music and SFX bytecode sequencer, and math/print/input routines; ECS EXEC deferred to stage 2) |
 | Cartridge memory maps: Mattel standard, 8K/12K/16K/24K, Atarisoft, INTV Corp, Intellicart banking, Mattel/ECS paging, cart RAM | done |
 | Intellivoice (SP0256 LPC-12 synthesizer + SPB640 FIFO; proprietary RESROM phrases silent) | done |
 | Entertainment Computer System (ECS): 2 KB RAM, second AY-3-8917 PSG, keyboard, ECS EXEC | planned (stage 2) |

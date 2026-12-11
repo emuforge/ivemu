@@ -118,6 +118,16 @@ Iterative boundary loops then built out each EXEC subsystem one verified contrac
   auto-suspend as one-shots. Tracing BurgerTime's pepper throw and enemy collisions likewise added
   zero-velocity `[base + 6]` countdown completion callbacks (`desc + 2`), `$141C` activation, and
   STIC collision dispatch through `desc + 6` rule tables.
+- **Procedural `$5008` GRAM modes, full EXEC object engine, and gamepad keypad overlay:** comparing
+  library screenshots and playtesting Bump 'n' Jump, Q*bert, Thin Ice, and Shark! Shark! closed a
+  second wave of shared EXEC contracts: procedural `$5008`/`$1F35` 4x4 and chain-code GRAM modes,
+  `$D000` to `$D3FF` 1 KB cart RAM, `$0102` 20 Hz VBlank divider, `$011A` (`$16CF`/`$16D5`) linked
+  MOB tracking, `POST_TITLE_SKIP_RETURN` (`PULR R7` / `PULR R5`) title-skip stack convention,
+  `$1041` secondary-header MOB cleanup, `$031B` active object pointer across callbacks, 20 Hz
+  `desc + 6` bit-0 background and bit-accurate MOB-to-MOB collision dispatch, `[base + 5]` 6-bit
+  animation accumulator stepping, `$1AF4` return registers, and deferred `$500E` FG/BG transitions.
+  In the app shell (`apps/ivemu/src/keypad.rs`), holding `L2`/`LT` opens a compact 3x4 on-screen
+  Intellivision keypad navigated with the D-pad or left stick and pressed with South (`A`/`Cross`).
 
 ### 4. Hardware bugs caught by playtesting and closed-box cross-checks
 
@@ -150,5 +160,4 @@ read):
   knowledge cannot be ruled out (`ATTRIBUTION.md`). Exact per-scanline STIC BUSRQ cycle stealing
   has not been measured on physical silicon with a logic analyzer, proprietary Intellivoice RESROM
   phrases remain silent, ECS hardware is deferred to stage 2, and a few EXEC routines (such as
-  interrupt-driven multi-digit `$194C`/`$1951` keypad entry and linked child MOB offsets) remain
-  partial ([Status](status.md)).
+  interrupt-driven multi-digit `$194C`/`$1951` keypad entry) remain partial ([Status](status.md)).

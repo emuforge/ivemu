@@ -23,3 +23,5 @@ not ported from any other Intellivision emulator. [The credits](../ATTRIBUTION.m
 - **Shared AY-3-8914 PSG support in `forge-ym2149`**, extending forge's YM2149F chip crate with
   General Instrument's 16-step envelope, DAC curve, and Intellivision register layout
   ([Sound](hw/sound.md)).
+- **Gamepad-friendly Intellivision controls**, pairing 16-direction analog left-stick disc input
+  with an `L2`/`LT` on-screen 3x4 keypad overlay across standalone, libretro, Android, and WebAssembly.
