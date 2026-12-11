@@ -422,6 +422,7 @@ impl Bus {
                 // Drain remaining queued object/process callbacks for a `$17D5`/`$11FA` caller,
                 // then pop the caller's return address via `PULR R7`.
                 if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    self.system_ram[0x011B] = r1;
                     cpu.r[0] = r0;
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
@@ -503,6 +504,7 @@ impl Bus {
                     cpu.interruptible = true;
                     Some(24)
                 } else if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    self.system_ram[0x011B] = r1;
                     cpu.r[0] = r0;
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
@@ -540,6 +542,7 @@ impl Bus {
                     cpu.flag_i = true;
                     cpu.interruptible = true;
                 } else if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    self.system_ram[0x011B] = r1;
                     cpu.r[0] = r0;
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
@@ -673,6 +676,7 @@ impl Bus {
             0x11FA | 0x17D5 => {
                 let ret_pc = cpu.r[5];
                 if let Some((cb, r0, r1, r2, r3)) = self.pop_active_obj_cb() {
+                    self.system_ram[0x011B] = r1;
                     self.write(cpu.r[6], ret_pc);
                     cpu.r[6] = cpu.r[6].wrapping_add(1);
                     cpu.r[0] = r0;
@@ -2329,7 +2333,17 @@ impl Bus {
     fn exec_boot_header(&mut self, cpu: &mut Cp1610, hdr_base: u16) {
         self.system_ram[0x00F0] = hdr_base.wrapping_add(0x14);
         self.scratch_ram[0x02] = 0x03;
+        self.scratch_ram[0x1A] = 0x00;
         self.exec_state.frame_count = 0;
+        self.exec_state.pending_input = None;
+        self.exec_state.pending_obj_cb_len = 0;
+        self.exec_state.pending_proc_len = 0;
+        // Deactivate any previous EXEC objects and hide leftover STIC MOBs (e.g. across `$1041`
+        // secondary-header boots such as Bump 'n' Jump's title -> player-select transition).
+        for m in 0..8 {
+            self.system_ram[0x011D + m * 8 + 1] = 0;
+            self.stic.write(m as u16, 0, true);
+        }
         let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
         self.exec_state.header = hdr;
 
@@ -2338,14 +2352,17 @@ impl Bus {
         self.apply_header_stic_defaults(hdr);
 
         // If $500C bit 7 is set, call the code immediately following the NUL-terminated title
-        // string. Real EXEC has interrupts enabled (I=true) when entering this hook, so games
-        // that install a custom ISR without an explicit EIS begin receiving VBlank interrupts.
+        // string. Real EXEC has interrupts enabled (I=true) when entering this hook, with the
+        // skip-title return (`POST_TITLE_SKIP_RETURN`) on the stack and the normal title-screen
+        // return (`POST_TITLE_HOOK_RETURN`) in `R5`, so `JR R5` or `PSHR R5; ...; PULR R7`
+        // returns to the title screen while `PULR R7` / `PULR R5; ...; PULR R7` / `ADDI #3, R5;
+        // JR R5` skips directly into `$5004` (`MAIN`).
         if (hdr.flags & 0x0080) != 0 && hdr.title_ptr >= 0x4800 {
             let (_year, _title, after_nul) =
                 exec::read_title_string(|a| self.read(a), hdr.title_ptr);
             if self.cartridge.is_mapped(after_nul) {
                 self.exec_state.phase = ExecPhase::PostTitleHook;
-                self.write(cpu.r[6], exec::POST_TITLE_HOOK_RETURN);
+                self.write(cpu.r[6], exec::POST_TITLE_SKIP_RETURN);
                 cpu.r[6] = cpu.r[6].wrapping_add(1);
                 cpu.r[5] = exec::POST_TITLE_HOOK_RETURN;
                 cpu.set_pc(after_nul);
@@ -2920,62 +2937,43 @@ impl Bus {
             }
             let vel = self.system_ram[base + 4];
             let use_exec_gram = has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
-            if attr != 0 && (x_fp | y_fp) != 0 {
-                // Step packed `(vx_i8 << 8 | vy_i8)` velocity and `[base + 6]` step/timer
-                // countdowns on EXEC's 20 Hz tick for active objects (`desc != 0`).
-                // - Homing objects (`vel != 0`): decrement `[base + 6]` to `0`, stop velocity,
-                //   snap to `[base + 7]`, and fire `desc + 2` once.
-                // - Stationary/periodic objects (`vel == 0`): decrement `[base + 6]` while `> 1`;
-                //   once `[base + 6] == 1`, keep it at `1` and fire `desc + 2` on each 20 Hz tick
-                //   until the callback clears `[base + 6] = 0` or sets a new wait count.
-                if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 {
-                    if vel != 0 {
-                        let vx = i32::from((vel >> 8) as u8 as i8) << 3;
-                        let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
-                        x_fp = (i32::from(x_fp) + vx) as u16;
-                        y_fp = (i32::from(y_fp) + vy) as u16;
-                        self.system_ram[base + 2] = x_fp;
-                        self.system_ram[base + 3] = y_fp;
-                    }
-                    if (self.system_ram[base + 5] & 0x8000) != 0 {
-                        self.system_ram[base + 5] &= !0x8000;
-                    }
-                    let steps = self.system_ram[base + 6];
-                    if steps > 0 {
-                        let target = self.system_ram[base + 7];
-                        let fire = if target != 0 {
-                            let rem = steps - 1;
-                            self.system_ram[base + 6] = rem;
-                            if rem == 0 {
-                                self.system_ram[base + 4] = 0;
-                                x_fp = target & 0xFF00;
-                                y_fp = (target & 0x00FF) << 8;
-                                self.system_ram[base + 2] = x_fp;
-                                self.system_ram[base + 3] = y_fp;
-                                true
-                            } else {
-                                false
-                            }
-                        } else if steps > 1 {
-                            self.system_ram[base + 6] = steps - 1;
-                            false
-                        } else {
-                            true
-                        };
-                        if fire && use_exec_gram {
-                            let cb = exec::read_bidecle(|a| self.read(a), desc.wrapping_add(2));
-                            if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                                self.exec_state.push_pending_obj_cb((
-                                    cb,
-                                    m as u16,
-                                    0x031D + (m as u16) * 8,
-                                    0,
-                                    0,
-                                ));
-                            }
+            // Step packed `(vx_i8 << 8 | vy_i8)` velocity and `[base + 6]` step/timer countdowns
+            // on EXEC's 20 Hz tick for active objects (`desc != 0`), including invisible timer
+            // objects whose `(x_fp, y_fp)` are zero (e.g. Shark! Shark! OBJ6). When `[base + 6]`
+            // decrements to `0`, fire `desc + 2` without clobbering `[base + 4]` or `[base + 7]`
+            // (games such as Bump 'n' Jump and Q*bert store private state in `[base + 7]`, and
+            // callbacks reload `[base + 6]` via `$031B` or clear `[base + 4]` themselves).
+            if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 {
+                if vel != 0 {
+                    let vx = i32::from((vel >> 8) as u8 as i8) << 3;
+                    let vy = i32::from((vel & 0xFF) as u8 as i8) << 3;
+                    x_fp = (i32::from(x_fp) + vx) as u16;
+                    y_fp = (i32::from(y_fp) + vy) as u16;
+                    self.system_ram[base + 2] = x_fp;
+                    self.system_ram[base + 3] = y_fp;
+                }
+                if (self.system_ram[base + 5] & 0x8000) != 0 {
+                    self.system_ram[base + 5] &= !0x8000;
+                }
+                let steps = self.system_ram[base + 6];
+                if steps > 0 {
+                    let rem = steps - 1;
+                    self.system_ram[base + 6] = rem;
+                    if rem == 0 && use_exec_gram {
+                        let cb = exec::read_bidecle(|a| self.read(a), desc.wrapping_add(2));
+                        if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                            self.exec_state.push_pending_obj_cb((
+                                cb,
+                                m as u16,
+                                0x031D + (m as u16) * 8,
+                                0,
+                                0,
+                            ));
                         }
                     }
                 }
+            }
+            if attr != 0 && (x_fp | y_fp) != 0 {
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
 

@@ -26,8 +26,13 @@ pub const ISR_RETURN: u16 = 0x1014;
 /// Default EXEC VBlank ISR handler installed into `$0100`–`$0101` at boot.
 pub const DEFAULT_ISR_TRAP: u16 = 0x1026;
 /// Return point after a `$500C` bit-7 post-title-string hook returns via `JR R5`.
-/// Hooks that skip the EXEC title screen (e.g. `ADDI #3, R5; JR R5`) land in `$1FE1..=$1FE6`.
+/// Hooks that skip the EXEC title screen (e.g. `ADDI #3, R5; JR R5` or `PULR R7`) land in
+/// `$1FE1..=$1FE6`.
 pub const POST_TITLE_HOOK_RETURN: u16 = 0x1FE0;
+/// Stack return address pushed before calling a `$500C` bit-7 post-title hook so hooks that pop
+/// the EXEC title-screen frame (`PULR R7` or `PULR R5; ...; PULR R7`, e.g. Bump 'n' Jump) skip
+/// the title wait loop and launch `$5004` (`MAIN`) immediately.
+pub const POST_TITLE_SKIP_RETURN: u16 = 0x1FE1;
 /// Idle loop while waiting on our built-in title screen.
 pub const TITLE_IDLE_LOOP: u16 = 0x1FE8;
 /// EXEC main scheduler loop entered after calling the game's `$5004` init routine.

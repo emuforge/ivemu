@@ -75,8 +75,9 @@ observe the expected addresses:
 | `$014B` to `$0154` | 10 bytes | Tone sweep, vibrato, and noise sweep delta state (`$0151` = noise sweep) |
 | `$0159` | 1 byte | Caller `R0` parameter passed into `$1607`/`$160A`/`$1EB4`/`$1EC4`/`$1ED5` |
 | `$02F0` | 1 word | Pointer to active header's MOB GRAM table (`hdr_base + $14`, initially `$5014`; re-bootable via `$1041`) |
-| `$02F1` to `$031C` | 44 words | CP1610 call stack (`R6` starts at `$02F1`, post-increment on push) |
-| `$031D` to `$035C` | 64 words | 8 x 8-word EXEC MOB records (`+0` attr, `+1` desc ptr, `+2` X 8.8, `+3` Y 8.8, `+4` velocity, `+5` anim/flags, `+6` step/timer count, `+7` homing target) |
+| `$02F1` to `$031A` | 42 words | CP1610 call stack (`R6` starts at `$02F1`, post-increment on push) |
+| `$031B` | 1 word | Current EXEC object pointer (`$031D + m * 8`) set before dispatching an object callback |
+| `$031D` to `$035C` | 64 words | 8 x 8-word EXEC MOB records (`+0` attr, `+1` desc ptr, `+2` X 8.8, `+3` Y 8.8, `+4` velocity, `+5` anim/flags, `+6` step/timer count, `+7` homing target or game-private word) |
 | `$035D` | 1 word | Hand-controller dispatch table pointer (`[disc, keypad, action]` bidecles) |
 | `$035E` | 1 word | 16-bit EXEC pseudo-random generator state |
 | `$035F` | 1 word | 16-bit active sound or music script pointer |
@@ -110,11 +111,14 @@ observe the expected addresses:
      (for example `1F0..180` in BurgerTime, `190..1F0` with shared slot `1C0` in Frogger so cards
      `48..49` remain free for road cars, `0F0..080` in Astrosmash, and single-res `1E8`/`1E0` in
      Night Stalker).
-4. If `$500C` bit 7 is set, EXEC calls the code right after the title NUL with `R5 = $1FE0` and
-   `$1FE0` pushed on the stack. Returning to `$1FE0` displays ivemu's built-in title screen (which
+4. On booting a header (at reset or via `$1041`), EXEC deactivates all 8 prior EXEC object
+   descriptors (`[base + 1] = 0`), clears `$011A`, and hides prior STIC MOBs so secondary headers
+   do not inherit stale sprites. If `$500C` bit 7 is set, EXEC calls the code right after the title
+   NUL with `R5 = $1FE0` and `$1FE1` (`POST_TITLE_SKIP_RETURN`) pushed on the stack. Returning to
+   `$1FE0` (`JR R5` or `PSHR R5; ...; PULR R7`) displays ivemu's built-in title screen (which
    carries no console-maker branding, and preserves BACKTAB if the hook already drew custom title
-   art). Returning to `$1FE1` to `$1FE6` (such as `ADDI #3, R5; JR R5`) skips the title screen and
-   launches `$5004` (`MAIN`) directly.
+   art). Returning to `$1FE1` to `$1FE6` (such as `PULR R7`, `PULR R5; ...; PULR R7`, or
+   `ADDI #3, R5; JR R5`) skips the title screen and launches `$5004` (`MAIN`) directly.
 5. On entering `RunningGame`, EXEC loads the `$5002` process table, executes the `$5008` GRAM
    card-builder table, enables STIC display (`$0020`), and enters `$5004` (`MAIN`) with `R5 = $1FEC`.
 
@@ -188,14 +192,15 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
   - bit 6 (`$0040`) -> STIC Y `YRES` (`$0080`)
   - bit 5 (`$0020`) -> STIC A `PRIO` (`$2000`)
   - bit 4 (`$0010`) -> STIC A `FG[3]` (`$1000`), bits 2..0 -> STIC A `FG[2:0]`.
-- **Homing velocity, linked MOBs, and `[base + 6]` callbacks:** on each 20 Hz tick, active objects
-  step their 8.8 `(X, Y)` positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`).
-  Objects with their bit set in `$011A` (`$16CF` / `$16D5`, such as Bump 'n' Jump's 3-layer player
-  car and Armor Battle's 2-layer tanks) inherit `(X, Y)` from `MOB m - 1`. For homing objects
-  (`[base + 7] != 0`), `[base + 6]` counts down to `0`, stops velocity, snaps to `[base + 7]`, and
-  fires `desc + 2` once; for non-homing timed/periodic objects (`[base + 7] == 0`), `[base + 6]`
-  counts down to `1` and fires `desc + 2` on each 20 Hz tick while remaining `1` until the callback
-  clears `[base + 6] = 0` or sets a new wait count.
+- **Velocity, linked MOBs, `$031B`, and `[base + 6]` callbacks:** on each 20 Hz tick, active objects
+  (`desc != 0`, including invisible timer objects with `(X, Y) == (0, 0)`) step their 8.8 `(X, Y)`
+  positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`). Objects with their bit set in
+  `$011A` (`$16CF` / `$16D5`, such as Bump 'n' Jump's 3-layer player car and Armor Battle's 2-layer
+  tanks) inherit `(X, Y)` from `MOB m - 1`. Whenever `[base + 6] > 0`, EXEC decrements it by `1`;
+  when it reaches `0`, EXEC queues `desc + 2` without clobbering `[base + 4]` or `[base + 7]`
+  (games store private state in `[base + 7]` and either stop velocity or re-arm `[base + 6]` inside
+  their callback). Before invoking any object callback (`desc + 0`, `desc + 2`, or collision rules),
+  EXEC writes the active object's pointer (`$031D + m * 8`) into `$031B`.
 - **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
   animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
   the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.

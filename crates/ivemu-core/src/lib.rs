@@ -1126,7 +1126,8 @@ mod tests {
         assert_eq!(c.bus.scratch_ram[0x68], 9);
         assert_eq!(c.bus.scratch_ram[0x62], 6);
         assert_eq!(c.bus.scratch_ram[0x63], 0x4D); // low byte of $034D
-        assert_eq!(c.bus.system_ram[b + 6], 1); // non-homing periodic timer stays armed at 1
+        assert_eq!(c.bus.system_ram[0x011B], 0x034D); // $031B holds current EXEC object ptr
+        assert_eq!(c.bus.system_ram[b + 6], 0); // [base+6] counts down to 0 and fires desc+2
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
     }
 
@@ -1699,13 +1700,21 @@ mod tests {
         // $5040 MAIN: return to EXEC main loop.
         words[0x0040] = 0x00AF;
 
-        // $5050 MOB0 periodic callback: increment scratch $0160, JR R5.
+        // $5050 MOB0 periodic callback: increment scratch $0160 and re-arm [$031B + 6] = 1, JR R5
+        // (matching Bump 'n' Jump's `$56F7` pattern).
         words[0x0050] = 0x0280; // MVI $0160, R0
         words[0x0051] = 0x0160;
         words[0x0052] = 0x0008; // INCR R0
         words[0x0053] = 0x0240; // MVO R0, $0160
         words[0x0054] = 0x0160;
-        words[0x0055] = 0x00AF; // JR R5
+        words[0x0055] = 0x02B8; // MVII #1, R0
+        words[0x0056] = 0x0001;
+        words[0x0057] = 0x0281; // MVI $031B, R1 (current EXEC object ptr)
+        words[0x0058] = 0x031B;
+        words[0x0059] = 0x02F9; // ADDI #6, R1
+        words[0x005A] = 0x0006;
+        words[0x005B] = 0x0248; // MVO@ R0, R1 (write 1 to [obj + 6])
+        words[0x005C] = 0x00AF; // JR R5
 
         // $5070 MOB0 descriptor: completion/periodic callback = $5050.
         words[0x0072] = 0x50;
@@ -1735,15 +1744,15 @@ mod tests {
         }
         assert_eq!(divs, vec![2, 1, 0, 2]);
 
-        // Set up MOB0 with vel != 0, [base+6] = 1, [base+7] = 0 (non-homing periodic controller),
-        // and link MOB1 to MOB0 via $011A bit 1 ($16CF).
+        // Set up MOB0 with vel != 0, [base+6] = 1, and non-zero private state in [base+7]
+        // (matching Bump 'n' Jump's enemy records), and link MOB1 to MOB0 via $011A bit 1 ($16CF).
         c.bus.system_ram[0x011D] = 0x1840; // MOB0 attr
         c.bus.system_ram[0x011E] = 0x5070; // desc
         c.bus.system_ram[0x011F] = 0x5000; // X = $50
         c.bus.system_ram[0x0120] = 0x4000; // Y = $40
         c.bus.system_ram[0x0121] = 0x0400; // non-zero horizontal velocity
         c.bus.system_ram[0x0123] = 0x0001; // [base+6] = 1
-        c.bus.system_ram[0x0124] = 0x0000; // [base+7] = 0 (non-homing)
+        c.bus.system_ram[0x0124] = 0x0233; // private game data in [base+7] (must NOT snap X/Y)
 
         c.bus.system_ram[0x0125] = 0x1042; // MOB1 attr (red body, own X/Y initially 0)
         c.bus.system_ram[0x0126] = 0x5070;
@@ -1754,12 +1763,81 @@ mod tests {
         for _ in 0..9 {
             c.run_frame(Input::default());
         }
-        // MOB0 callback fired repeatedly (3 ticks across 9 frames) and stayed armed at 1.
+        // MOB0 callback fired repeatedly via $031B re-arm, preserved velocity, and did not snap
+        // X/Y to [base+7].
         assert!(c.bus.scratch_ram[0x60] >= 2, "periodic MOB0 callback must fire repeatedly");
+        assert_eq!(c.bus.system_ram[0x011B], 0x031D);
+        assert_eq!(c.bus.system_ram[0x0121], 0x0400);
         assert_eq!(c.bus.system_ram[0x0123], 1);
         // MOB1 followed MOB0's moved (X, Y) position.
         assert_eq!(c.bus.system_ram[0x0127], c.bus.system_ram[0x011F]);
         assert_eq!(c.bus.system_ram[0x0128], c.bus.system_ram[0x0120]);
         assert!(c.bus.system_ram[0x011F] > 0x5000);
+    }
+
+    #[test]
+    fn post_title_hook_pulr_r7_skips_title_and_1041_clears_old_mobs() {
+        let mut words = vec![0u16; 4096];
+        // Primary header at $5000 with $500C bit 7 hook doing `PULR R7` to skip title screen.
+        words[0x0000] = 0x90;
+        words[0x0001] = 0x50;
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50; // MAIN = $5040
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0030] = 83;
+        words[0x0031] = 0x0000; // NUL
+        words[0x0032] = 0x02B7; // PULR R7 -> POST_TITLE_SKIP_RETURN -> enter_game_main_direct
+
+        // $5040 MAIN: mark $0160 = 1 and return to EXEC main loop.
+        words[0x0040] = 0x02B8; // MVII #1, R0
+        words[0x0041] = 0x0001;
+        words[0x0042] = 0x0240; // MVO R0, $0160
+        words[0x0043] = 0x0160;
+        words[0x0044] = 0x00AF; // JR R5
+
+        // Secondary header at $5100 (for $1041 with R0 = $5114), also skipping title via PULR R7.
+        words[0x0100] = 0x90;
+        words[0x0101] = 0x50;
+        words[0x0104] = 0x40;
+        words[0x0105] = 0x51; // MAIN2 = $5140
+        words[0x010A] = 0x30;
+        words[0x010B] = 0x51;
+        words[0x010C] = 0x0080;
+        words[0x0130] = 83;
+        words[0x0131] = 0x0000;
+        words[0x0132] = 0x02B7; // PULR R7
+        words[0x0140] = 0x02B8; // MVII #2, R0
+        words[0x0141] = 0x0002;
+        words[0x0142] = 0x0240; // MVO R0, $0160
+        words[0x0143] = 0x0160;
+        words[0x0144] = 0x00AF; // JR R5
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        // Without any button press, PULR R7 skips TitleScreen directly into RunningGame MAIN.
+        c.run_frame(Input::default());
+        assert_eq!(c.bus.exec_state.phase, exec::ExecPhase::RunningGame);
+        assert_eq!(c.bus.scratch_ram[0x60], 1);
+
+        // Populate a live EXEC object and STIC MOB, then boot secondary header via $1041.
+        c.bus.system_ram[0x011D] = 0x1840;
+        c.bus.system_ram[0x011E] = 0x5070;
+        c.bus.system_ram[0x011F] = 0x5000;
+        c.bus.system_ram[0x0120] = 0x4000;
+        c.bus.scratch_ram[0x1A] = 0x06;
+        c.bus.stic.write(0, 0x0250, true);
+
+        c.cpu.r[0] = 0x5114;
+        c.cpu.set_pc(0x1041);
+        assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
+        c.run_frame(Input::default());
+
+        assert_eq!(c.bus.exec_state.phase, exec::ExecPhase::RunningGame);
+        assert_eq!(c.bus.scratch_ram[0x60], 2);
+        assert_eq!(c.bus.system_ram[0x011E], 0); // old MOB0 descriptor cleared
+        assert_eq!(c.bus.scratch_ram[0x1A], 0); // linked MOB mask cleared
+        assert_eq!(c.bus.stic.regs[0], 0); // leftover STIC MOB0 hidden
     }
 }
