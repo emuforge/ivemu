@@ -1332,6 +1332,7 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
     let mut gram_diff = false;
     let mut mob_diff = false;
     let mut script_spec: Option<String> = None;
+    let mut watch_pcs: Vec<u16> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1375,6 +1376,16 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             "--script" => {
                 i += 1;
                 script_spec = args.get(i).cloned();
+            }
+            "--watch-pc" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    watch_pcs = s
+                        .split(',')
+                        .filter_map(|p| u16::from_str_radix(p.trim_start_matches('$'), 16).ok())
+                        .filter(|&a| a >= 0x4800)
+                        .collect();
+                }
             }
             other if !other.starts_with('-') && rom_path.is_none() => {
                 rom_path = Some(PathBuf::from(other));
@@ -1459,8 +1470,23 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
         } else {
             sweep_input(f)
         };
+        let mut watch_hits = 0usize;
         real.run_frame_stepped(inp, &mut |cpu, bus| {
             let pc = cpu.pc();
+            if !watch_pcs.is_empty() && watch_pcs.contains(&pc) && watch_hits < 12 {
+                watch_hits += 1;
+                println!(
+                    "WATCH REAL f={f:3} pc=${pc:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} [$031B]={:04X} [$011A]={:02X}",
+                    cpu.r[0],
+                    cpu.r[1],
+                    cpu.r[2],
+                    cpu.r[3],
+                    cpu.r[4],
+                    cpu.r[5],
+                    bus.system_ram[0x011B],
+                    bus.scratch_ram[0x1A],
+                );
+            }
             if (0x1000..=0x1FFF).contains(&pc)
                 && !(0x1000..=0x1FFF).contains(&prev_pc)
                 && !(0x1004..=0x101D).contains(&pc)
@@ -1472,7 +1498,28 @@ pub fn cmd_fw_diff(args: &[String]) -> ExitCode {
             }
             prev_pc = pc;
         });
-        ours.run_frame(inp);
+        if watch_pcs.is_empty() {
+            ours.run_frame(inp);
+        } else {
+            let mut ours_hits = 0usize;
+            ours.run_frame_stepped(inp, &mut |cpu, bus| {
+                let pc = cpu.pc();
+                if watch_pcs.contains(&pc) && ours_hits < 12 {
+                    ours_hits += 1;
+                    println!(
+                        "WATCH OURS f={f:3} pc=${pc:04X} R0={:04X} R1={:04X} R2={:04X} R3={:04X} R4={:04X} R5={:04X} [$031B]={:04X} [$011A]={:02X}",
+                        cpu.r[0],
+                        cpu.r[1],
+                        cpu.r[2],
+                        cpu.r[3],
+                        cpu.r[4],
+                        cpu.r[5],
+                        bus.system_ram[0x011B],
+                        bus.scratch_ram[0x1A],
+                    );
+                }
+            });
+        }
 
         if psg_trace {
             let mut cur_psg = [0u8; 14];

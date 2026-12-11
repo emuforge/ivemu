@@ -31,7 +31,7 @@ pub use input::{Controller, Disc, Input};
 pub use stic::{HEIGHT, Region, WIDTH};
 
 /// Current savestate format version for [`Console`].
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Power-on settings that affect deterministic execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1129,6 +1129,80 @@ mod tests {
         assert_eq!(c.bus.system_ram[0x011B], 0x034D); // $031B holds current EXEC object ptr
         assert_eq!(c.bus.system_ram[b + 6], 0); // [base+6] counts down to 0 and fires desc+2
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
+    }
+
+    #[test]
+    fn exec_collision_table_odd_bg_and_bit_swapped_targets() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x00;
+        words[0x0001] = 0x52; // mob_pic_base = $5200
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50; // MAIN = $5040
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080;
+        words[0x0030] = 83;
+        words[0x0031] = 0x0000;
+        words[0x0032] = 0x02B7; // PULR R7 -> skip directly to MAIN
+
+        // $5040 MAIN: JR R5.
+        words[0x0040] = 0x00AF;
+
+        // $5050 background collision callback: store R0 -> $0160, R4 low byte -> $0161, JR R5.
+        words[0x0050] = 0x0240;
+        words[0x0051] = 0x0160;
+        words[0x0052] = 0x0244;
+        words[0x0053] = 0x0161;
+        words[0x0054] = 0x00AF;
+
+        // $5060 MOB-to-MOB collision callback: store R3 -> $0162, R2 low byte -> $0163, JR R5.
+        words[0x0060] = 0x0243;
+        words[0x0061] = 0x0162;
+        words[0x0062] = 0x0242;
+        words[0x0063] = 0x0163;
+        words[0x0064] = 0x00AF;
+
+        // $5100 descriptor with odd rule header `0x0005` (bit 0 = background handler at +7..8,
+        // plus 2 MOB-to-MOB pairs at +9..12):
+        // - Pair 0: `(w_lo>>8=2, w_hi>>8=1)` -> MOB 3 (`bit2=0, bit1=1, bit0=1`) -> $5060
+        // - Pair 1: `(w_lo>>8=1, w_hi>>8=0)` -> MOB 4 (`bit2=1, bit1=0, bit0=0`) -> $5060
+        words[0x0104] = 1;
+        words[0x0106] = 0x0005;
+        words[0x0107] = 0x0050;
+        words[0x0108] = 0x0050; // bg_cb = $5050
+        words[0x0109] = 0x0260;
+        words[0x010A] = 0x0150; // target MOB 3 -> $5060
+        words[0x010B] = 0x0160;
+        words[0x010C] = 0x0050; // target MOB 4 -> $5060
+
+        for i in 0..16 {
+            words[0x0200 + i] = 0x00FF;
+        }
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+
+        // Set up MOB 0 pointing at $5100 and inject STIC background (bit 8) + MOB 4 (bit 4).
+        c.bus.system_ram[0x011D] = 0x1847;
+        c.bus.system_ram[0x011E] = 0x5100;
+        c.bus.system_ram[0x011F] = 0x4000;
+        c.bus.system_ram[0x0120] = 0x4000;
+        c.bus.stic.regs[0x18] = 0x0100 | (1 << 4);
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x60], 0); // MOB 0 bg callback fired
+        assert_eq!(c.bus.scratch_ram[0x61], 0x50); // R4 = $5050
+        assert_eq!(c.bus.scratch_ram[0x62], 4); // R3 = target MOB 4
+        assert_eq!(c.bus.scratch_ram[0x63], 0x00); // R2 = $5100 (desc)
+
+        // Now inject MOB 3 (bit 3) and confirm pair `(2, 1)` decodes to MOB 3.
+        c.bus.stic.regs[0x18] = 1 << 3;
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+        }
+        assert_eq!(c.bus.scratch_ram[0x62], 3);
     }
 
     #[test]

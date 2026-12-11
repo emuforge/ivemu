@@ -236,7 +236,7 @@ pub struct ExecState {
     /// Number of valid entries in `pending_procs`.
     pub pending_proc_len: u8,
     /// Pending EXEC object completion/collision callbacks `(addr, r0, r1, r2, r3)`.
-    pub pending_obj_cbs: [(u16, u16, u16, u16, u16); 8],
+    pub pending_obj_cbs: [(u16, u16, u16, u16, u16); 16],
     /// Number of valid entries in `pending_obj_cbs`.
     pub pending_obj_cb_len: u8,
     /// Unhandled EXEC entry points observed during execution (diagnostic only, not saved).
@@ -262,7 +262,7 @@ impl ExecState {
         self.procs = [(0, 0, 0); 8];
         self.pending_procs = [0; 8];
         self.pending_proc_len = 0;
-        self.pending_obj_cbs = [(0, 0, 0, 0, 0); 8];
+        self.pending_obj_cbs = [(0, 0, 0, 0, 0); 16];
         self.pending_obj_cb_len = 0;
         self.unhandled_calls.clear();
     }

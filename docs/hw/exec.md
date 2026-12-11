@@ -204,14 +204,16 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
 - **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
   animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
   the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.
-- **Hardware collision dispatch (`desc + 0` border and `desc + 6` MOB rules):** on VBlank, EXEC
-  inspects each active interacting object's STIC collision latch (`$0018 + m`). When bit 9
-  (`$0200`, border collision) is set, EXEC dispatches any mapped border callback at `desc + 0` with
-  `(R0 = m, R1 = obj_m, R2 = 0, R3 = 9)`. For MOB-to-MOB collisions, EXEC checks the descriptor's
-  rule table at `desc + 6` (word count followed by `(w_lo, w_hi)` pairs encoding `target_bit =
-  (((w_lo >> 8) & 3) << 1) | ((w_hi >> 8) & 3)` and callback `(w_lo & $FF) | ((w_hi & $FF) << 8)`),
-  queues matching callbacks with `(R0 = m, R1 = obj_m, R2 = obj_target, R3 = target_bit)`, and
-  clears the latch.
+- **Hardware collision dispatch (`desc + 0` border, `desc + 6` bit 0 background, and MOB rules):**
+  on EXEC's 20 Hz tick, EXEC inspects each active interacting object's STIC collision latch
+  (`$0018 + m`), then clears the latch. When bit 9 (`$0200`, border collision) is set, EXEC
+  dispatches any mapped border callback at `desc + 0`. At `desc + 6`, bit 0 (`1`) indicates a
+  background-collision bidecle (STIC bit 8, `$0100`) at `desc + 7..8`, followed by
+  `(rule_val & !1) / 2` MOB-to-MOB pairs starting at `desc + 9` (or `desc + 7` when bit 0 is `0`).
+  Each MOB-to-MOB pair `(w_lo, w_hi)` encodes the 3-bit target MOB index (`0..7`) across
+  `bit2 = (w_lo >> 8) & 1`, `bit1 = (w_lo >> 9) & 1`, `bit0 = (w_hi >> 8) & 1` and the 16-bit
+  callback `(w_lo & $FF) | ((w_hi & $FF) << 8)`, dispatched with `(R0 = m, R1 = obj_m, R2 = desc,
+  R3 = target_bit, R4 = cb, $031B = obj_m)`.
 
 ### 5. EXEC music and sound-effect engine (`exec_sound.rs`)
 

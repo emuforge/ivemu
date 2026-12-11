@@ -427,6 +427,7 @@ impl Bus {
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
                     cpu.r[3] = r3;
+                    cpu.r[4] = cb;
                     cpu.r[5] = exec::PROC_DRAIN_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -509,6 +510,7 @@ impl Bus {
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
                     cpu.r[3] = r3;
+                    cpu.r[4] = cb;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -547,6 +549,7 @@ impl Bus {
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
                     cpu.r[3] = r3;
+                    cpu.r[4] = cb;
                     cpu.r[5] = exec::CALLBACK_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -683,6 +686,7 @@ impl Bus {
                     cpu.r[1] = r1;
                     cpu.r[2] = r2;
                     cpu.r[3] = r3;
+                    cpu.r[4] = cb;
                     cpu.r[5] = exec::PROC_DRAIN_RETURN;
                     cpu.set_pc(cb);
                     cpu.flag_i = true;
@@ -2977,10 +2981,18 @@ impl Bus {
                 let x = (x_fp >> 8) & 0x00FF;
                 let y = (y_fp >> 8) & 0x007F;
 
-                // Dispatch EXEC descriptor collision callbacks (`desc + 0` border collision on STIC
-                // bit 9 and `desc + 6` MOB-to-MOB rule table) from STIC hardware collision latches
-                // (`$0018..=$001F`), then clear the latch.
-                if !via_bus && use_exec_gram && x != 0 {
+                // Dispatch EXEC descriptor collision callbacks on EXEC's 20 Hz tick from STIC
+                // hardware collision latches (`$0018..=$001F`), then clear the latch:
+                // - Border collision (STIC bit 9, `$0200`): `desc + 0..1`
+                // - `desc + 6` rule header: bit 0 (`1`) indicates a background-collision bidecle
+                //   (STIC bit 8, `$0100`) at `desc + 7..8`, followed by `(rule_val & !1) / 2`
+                //   MOB-to-MOB pairs starting at `desc + 9` (or `desc + 7` when bit 0 is `0`).
+                // - Each MOB-to-MOB pair `(w_lo, w_hi)` encodes the 3-bit target MOB index `0..7`
+                //   across `bit2 = (w_lo >> 8) & 1`, `bit1 = (w_lo >> 9) & 1`, `bit0 = (w_hi >> 8) & 1`
+                //   and the 16-bit callback in `(w_lo & $FF) | ((w_hi & $FF) << 8)`, dispatched
+                //   with `(R0 = m, R1 = obj_m, R2 = desc, R3 = target_bit, R4 = cb, $031B = obj_m)`.
+                //   Boundary-verified against Bump 'n' Jump and Shark! Shark!.
+                if !via_bus && self.exec_state.sub_tick == 0 && use_exec_gram && x != 0 {
                     let coll = self.stic.regs[0x18 + m] & 0x03FF;
                     if coll != 0 {
                         if (coll & 0x0200) != 0 {
@@ -2990,27 +3002,44 @@ impl Bus {
                                     bcb,
                                     m as u16,
                                     0x031D + (m as u16) * 8,
-                                    0,
+                                    bcb,
                                     9,
                                 ));
                             }
                         }
-                        let rule_words = self.read(desc.wrapping_add(6));
-                        if rule_words > 0 && rule_words <= 32 && rule_words.is_multiple_of(2) {
-                            let pairs = usize::from(rule_words / 2);
+                        let rule_val = self.read(desc.wrapping_add(6));
+                        if rule_val > 0 && rule_val <= 33 {
+                            let has_bg = (rule_val & 1) != 0;
+                            if has_bg && (coll & 0x0100) != 0 {
+                                let bg_cb =
+                                    exec::read_bidecle(|a| self.read(a), desc.wrapping_add(7));
+                                if bg_cb >= 0x4800 && self.cartridge.is_mapped(bg_cb) {
+                                    self.exec_state.push_pending_obj_cb((
+                                        bg_cb,
+                                        m as u16,
+                                        0x031D + (m as u16) * 8,
+                                        bg_cb,
+                                        8,
+                                    ));
+                                }
+                            }
+                            let pairs = usize::from((rule_val & !1) / 2);
+                            let pair_base = desc.wrapping_add(if has_bg { 9 } else { 7 });
                             for i in 0..pairs {
-                                let a = desc.wrapping_add(7 + (i as u16) * 2);
+                                let a = pair_base.wrapping_add((i as u16) * 2);
                                 let w_lo = self.read(a);
                                 let w_hi = self.read(a.wrapping_add(1));
-                                let target_bit = (((w_lo >> 8) & 0x03) << 1) | ((w_hi >> 8) & 0x03);
-                                if target_bit < 10 && (coll & (1u16 << target_bit)) != 0 {
+                                let target_bit = (((w_lo >> 8) & 1) << 2)
+                                    | (((w_lo >> 9) & 1) << 1)
+                                    | ((w_hi >> 8) & 1);
+                                if (coll & (1u16 << target_bit)) != 0 {
                                     let cb = (w_lo & 0x00FF) | ((w_hi & 0x00FF) << 8);
                                     if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
                                         self.exec_state.push_pending_obj_cb((
                                             cb,
                                             m as u16,
                                             0x031D + (m as u16) * 8,
-                                            0x031D + (target_bit & 7) * 8,
+                                            desc,
                                             target_bit,
                                         ));
                                     }
@@ -3019,7 +3048,7 @@ impl Bus {
                         }
                     }
                 }
-                if !via_bus && has_mob_pics {
+                if !via_bus && self.exec_state.sub_tick == 0 && has_mob_pics {
                     self.stic.regs[0x18 + m] = 0;
                 }
 
