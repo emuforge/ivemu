@@ -1914,9 +1914,15 @@ mod tests {
         words[0x000A] = 0x30;
         words[0x000B] = 0x50;
         words[0x000C] = 0x0080;
+        // $5032 post-title hook: draw a custom BACKTAB cell ($0200 = $0047), then PULR R7 ->
+        // POST_TITLE_SKIP_RETURN -> enter_game_main_direct (preserving the hook's BACKTAB art).
         words[0x0030] = 83;
         words[0x0031] = 0x0000; // NUL
-        words[0x0032] = 0x02B7; // PULR R7 -> POST_TITLE_SKIP_RETURN -> enter_game_main_direct
+        words[0x0032] = 0x02B8; // MVII #$0047, R0
+        words[0x0033] = 0x0047;
+        words[0x0034] = 0x0240; // MVO R0, $0200
+        words[0x0035] = 0x0200;
+        words[0x0036] = 0x02B7; // PULR R7 -> POST_TITLE_SKIP_RETURN -> enter_game_main_direct
 
         // $5040 MAIN: mark $0160 = 1 and return to EXEC main loop.
         words[0x0040] = 0x02B8; // MVII #1, R0
@@ -1944,10 +1950,12 @@ mod tests {
 
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
-        // Without any button press, PULR R7 skips TitleScreen directly into RunningGame MAIN.
+        // Without any button press, PULR R7 skips TitleScreen directly into RunningGame MAIN
+        // while preserving BACKTAB art drawn by the hook (Frogger, Carnival, DK Jr, etc.).
         c.run_frame(Input::default());
         assert_eq!(c.bus.exec_state.phase, exec::ExecPhase::RunningGame);
         assert_eq!(c.bus.scratch_ram[0x60], 1);
+        assert_eq!(c.bus.system_ram[0], 0x0047);
 
         // Populate a live EXEC object and STIC MOB, then boot secondary header via $1041.
         c.bus.system_ram[0x011D] = 0x1840;
@@ -1964,6 +1972,7 @@ mod tests {
 
         assert_eq!(c.bus.exec_state.phase, exec::ExecPhase::RunningGame);
         assert_eq!(c.bus.scratch_ram[0x60], 2);
+        assert_eq!(c.bus.system_ram[0], 0); // $1041 cleared prior BACKTAB before secondary header
         assert_eq!(c.bus.system_ram[0x011E], 0); // old MOB0 descriptor cleared
         assert_eq!(c.bus.scratch_ram[0x1A], 0); // linked MOB mask cleared
         assert_eq!(c.bus.stic.regs[0], 0); // leftover STIC MOB0 hidden

@@ -2342,8 +2342,10 @@ impl Bus {
         self.exec_state.pending_input = None;
         self.exec_state.pending_obj_cb_len = 0;
         self.exec_state.pending_proc_len = 0;
-        // Deactivate any previous EXEC objects and hide leftover STIC MOBs (e.g. across `$1041`
-        // secondary-header boots such as Bump 'n' Jump's title -> player-select transition).
+        // Clear prior BACKTAB, deactivate previous EXEC objects, and hide leftover STIC MOBs
+        // (e.g. across `$1041` secondary-header boots such as Bump 'n' Jump's title ->
+        // player-select transition) before running the new header's post-title hook.
+        self.system_ram[..240].fill(0);
         for m in 0..8 {
             self.system_ram[0x011D + m * 8 + 1] = 0;
             self.stic.write(m as u16, 0, true);
@@ -2384,11 +2386,16 @@ impl Bus {
     fn enter_game_main_direct(&mut self, cpu: &mut Cp1610) {
         let start = self.exec_state.header.program_start;
         if start >= 0x4800 && self.cartridge.is_mapped(start) {
+            let came_from_title_screen = self.exec_state.phase == ExecPhase::TitleScreen;
             self.exec_state.phase = ExecPhase::RunningGame;
             self.exec_state.frame_count = 0;
             self.exec_state.active_display = true;
-            for cell in &mut self.system_ram[..240] {
-                *cell = 0;
+            // Clear our built-in title screen text when exiting `TitleScreen`, but preserve
+            // custom BACKTAB art drawn by a `$500C` bit-7 hook that skipped the title pause
+            // directly into `MAIN` (e.g. Frogger, Carnival, Donkey Kong Junior, Mouse Trap,
+            // Scooby Doo's Maze Chase).
+            if came_from_title_screen {
+                self.system_ram[..240].fill(0);
             }
             let hdr = self.exec_state.header;
             self.apply_header_stic_defaults(hdr);
