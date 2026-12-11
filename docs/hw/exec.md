@@ -58,8 +58,8 @@ observe the expected addresses:
 | Address | Size | Role |
 |---|---|---|
 | `$0100` to `$0101` | 2 bytes | VBlank ISR bidecle vector (defaults to `$1026`) |
-| `$0102` | 1 byte | EXEC 20 Hz sub-frame divider (initialized to `3`) |
-| `$011A` | 1 byte | Active/collision MOB bitmask (`$16CF` sets bit `R0 & 7`, `$16D5` clears it) |
+| `$0102` | 1 byte | EXEC 20 Hz sub-frame divider (initialized to `3`; decrements `3 -> 2 -> 1 -> 0 -> 2` per VBlank) |
+| `$011A` | 1 byte | Linked/attached MOB bitmask (`$16CF` sets bit `R0 & 7`, `$16D5` clears it; linked `MOB m` tracks `MOB m-1`'s `(X, Y)`) |
 | `$011D` | 1 byte | Inactivity / debounce counter (decremented by `$14F1`) |
 | `$011F` to `$0120` | 2 bytes | Debounced left/right hand-controller state (`$40` when idle) |
 | `$0123` to `$0124` | 2 bytes | Pending inverted left/right hand-controller state (`!port_byte`) |
@@ -188,12 +188,14 @@ records at `$031D + m*8` (`m = 0..7`) with STIC MOBs and GRAM:
   - bit 6 (`$0040`) -> STIC Y `YRES` (`$0080`)
   - bit 5 (`$0020`) -> STIC A `PRIO` (`$2000`)
   - bit 4 (`$0010`) -> STIC A `FG[3]` (`$1000`), bits 2..0 -> STIC A `FG[2:0]`.
-- **Homing velocity and `[base + 6]` completion callbacks:** on each 20 Hz tick, active objects step
-  their 8.8 `(X, Y)` positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`) and
-  decrement `[base + 6]` whenever non-zero (for both moving homing objects and stationary timed
-  objects such as BurgerTime's pepper cloud or death animation). When `[base + 6]` reaches `0`,
-  homing objects halt and snap to `[base + 7]`, and EXEC queues any ROM descriptor completion
-  callback at `desc + 2` with `R0 = m` and `R1 = $031D + m*8`.
+- **Homing velocity, linked MOBs, and `[base + 6]` callbacks:** on each 20 Hz tick, active objects
+  step their 8.8 `(X, Y)` positions by packed `(vx_i8 << 8) | vy_i8` velocity (`[base + 4]`).
+  Objects with their bit set in `$011A` (`$16CF` / `$16D5`, such as Bump 'n' Jump's 3-layer player
+  car and Armor Battle's 2-layer tanks) inherit `(X, Y)` from `MOB m - 1`. For homing objects
+  (`[base + 7] != 0`), `[base + 6]` counts down to `0`, stops velocity, snaps to `[base + 7]`, and
+  fires `desc + 2` once; for non-homing timed/periodic objects (`[base + 7] == 0`), `[base + 6]`
+  counts down to `1` and fires `desc + 2` on each 20 Hz tick while remaining `1` until the callback
+  clears `[base + 6] = 0` or sets a new wait count.
 - **Activation (`$141C`) and hiding:** `$141C` marks `[base + 5]` bit 15 when an object's
   animation/timer word is non-zero; clearing an EXEC-managed object's `(X, Y)` to `(0, 0)` hides
   the corresponding STIC MOB on the next VBlank without affecting non-EXEC games.
@@ -219,7 +221,7 @@ EXEC drives the AY-3-8914 PSG at 60 Hz (`$1AAD` / `$1ABD` / VBlank ISR) in two m
     unison, and mode-`$0A` hardware single-shot decay envelopes (`R10 = $00`, period `R4/R5 = $0C00`
     on PSG channels A and B).
   - `$1AF4` exposes the same note-word decoder to cartridge custom sequencers (returning 12-bit PSG
-    period in `R0` and scaled duration in `R2`).
+    period in `R0`, scaled duration in `R1`, and tempo in `R2`).
 - **Mode-`$0C` SFX Bytecode Interpreter (`$1BBB`, `$1BBE`, `$1BBF`):**
   - Executes compact 1-word and 2-word sound commands at 60 Hz with priority arbitration in `$0146`
     and wait countdowns in `$014A`:

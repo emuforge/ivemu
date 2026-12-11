@@ -946,14 +946,15 @@ mod tests {
         assert_eq!(c.bus.psg.read(13), 0);
         assert_eq!(c.bus.scratch_ram[0x49], 0);
 
-        // Test $1AF4 note decoder.
+        // Test $1AF4 note decoder: period in R0, scaled duration in R1, tempo in R2.
         c.bus.system_ram[0x015F] = 0x5140;
         c.bus.scratch_ram[0x47] = 2;
         c.cpu.r[5] = 0x5030;
         c.cpu.set_pc(0x1AF4);
         assert!(c.bus.try_exec_trap(&mut c.cpu).is_some());
         assert_eq!(c.cpu.r[0], 0x011D);
-        assert_eq!(c.cpu.r[2], 16); // dur 4 (8) * tempo 2
+        assert_eq!(c.cpu.r[1], 16); // dur 4 (8) * tempo 2
+        assert_eq!(c.cpu.r[2], 2);
         assert_eq!(c.bus.system_ram[0x015F], 0x5141);
     }
 
@@ -1125,7 +1126,7 @@ mod tests {
         assert_eq!(c.bus.scratch_ram[0x68], 9);
         assert_eq!(c.bus.scratch_ram[0x62], 6);
         assert_eq!(c.bus.scratch_ram[0x63], 0x4D); // low byte of $034D
-        assert_eq!(c.bus.system_ram[b + 6], 0);
+        assert_eq!(c.bus.system_ram[b + 6], 1); // non-homing periodic timer stays armed at 1
         assert_eq!(c.bus.stic.regs[0x18 + 6], 0);
     }
 
@@ -1672,5 +1673,93 @@ mod tests {
         for (i, want) in expected.iter().enumerate() {
             assert_eq!(&c.bus.gram[i * 8..i * 8 + 8], want, "GRAM card {i} mismatch");
         }
+    }
+
+    #[test]
+    fn exec_0102_divider_011a_linked_mobs_and_periodic_obj_callback() {
+        let mut words = vec![0u16; 4096];
+        words[0x0000] = 0x90;
+        words[0x0001] = 0x50; // mob_pic_base = $5090
+        words[0x0004] = 0x40;
+        words[0x0005] = 0x50; // MAIN = $5040
+        words[0x000A] = 0x30;
+        words[0x000B] = 0x50;
+        words[0x000C] = 0x0080; // PostTitleHook
+        words[0x000E] = 0x0001; // FG/BG mode
+        words[0x0014] = 0x01F0;
+        words[0x0015] = 0x01E0;
+        words[0x0030] = 82;
+        // PostTitleHook immediately after NUL ($5032): draw non-zero BACKTAB cell and return to $1FE0.
+        words[0x0032] = 0x02B8; // MVII #$0047, R0 ('A' white)
+        words[0x0033] = 0x0047;
+        words[0x0034] = 0x0240; // MVO R0, $0200
+        words[0x0035] = 0x0200;
+        words[0x0036] = 0x00AF; // JR R5 (to $1FE0 -> enter_title_screen with hook_drew_backtab)
+
+        // $5040 MAIN: return to EXEC main loop.
+        words[0x0040] = 0x00AF;
+
+        // $5050 MOB0 periodic callback: increment scratch $0160, JR R5.
+        words[0x0050] = 0x0280; // MVI $0160, R0
+        words[0x0051] = 0x0160;
+        words[0x0052] = 0x0008; // INCR R0
+        words[0x0053] = 0x0240; // MVO R0, $0160
+        words[0x0054] = 0x0160;
+        words[0x0055] = 0x00AF; // JR R5
+
+        // $5070 MOB0 descriptor: completion/periodic callback = $5050.
+        words[0x0072] = 0x50;
+        words[0x0073] = 0x50;
+        words[0x0074] = 1;
+
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let mut c = Console::load(&bytes, &Settings::standard()).unwrap();
+        c.run_frame(Input::default());
+        // Post-title hook drew BACKTAB with $500E=1 -> TitleScreen must be in FG/BG mode.
+        assert!(c.bus.stic.fg_bg_mode);
+
+        // Exit title screen into RunningGame.
+        let mut act = Input::default();
+        act.left.action_top = true;
+        for f in 0..14 {
+            c.run_frame(if f == 10 { act } else { Input::default() });
+        }
+        assert!(c.bus.stic.fg_bg_mode);
+
+        // Verify $0102 cycles 2 -> 1 -> 0 -> 2 across EXEC VBlanks.
+        c.bus.scratch_ram[0x02] = 3;
+        let mut divs = Vec::new();
+        for _ in 0..4 {
+            c.run_frame(Input::default());
+            divs.push(c.bus.scratch_ram[0x02]);
+        }
+        assert_eq!(divs, vec![2, 1, 0, 2]);
+
+        // Set up MOB0 with vel != 0, [base+6] = 1, [base+7] = 0 (non-homing periodic controller),
+        // and link MOB1 to MOB0 via $011A bit 1 ($16CF).
+        c.bus.system_ram[0x011D] = 0x1840; // MOB0 attr
+        c.bus.system_ram[0x011E] = 0x5070; // desc
+        c.bus.system_ram[0x011F] = 0x5000; // X = $50
+        c.bus.system_ram[0x0120] = 0x4000; // Y = $40
+        c.bus.system_ram[0x0121] = 0x0400; // non-zero horizontal velocity
+        c.bus.system_ram[0x0123] = 0x0001; // [base+6] = 1
+        c.bus.system_ram[0x0124] = 0x0000; // [base+7] = 0 (non-homing)
+
+        c.bus.system_ram[0x0125] = 0x1042; // MOB1 attr (red body, own X/Y initially 0)
+        c.bus.system_ram[0x0126] = 0x5070;
+        c.bus.system_ram[0x0127] = 0x0000;
+        c.bus.system_ram[0x0128] = 0x0000;
+        c.bus.scratch_ram[0x1A] = 0x02; // link MOB1 to MOB0
+
+        for _ in 0..9 {
+            c.run_frame(Input::default());
+        }
+        // MOB0 callback fired repeatedly (3 ticks across 9 frames) and stayed armed at 1.
+        assert!(c.bus.scratch_ram[0x60] >= 2, "periodic MOB0 callback must fire repeatedly");
+        assert_eq!(c.bus.system_ram[0x0123], 1);
+        // MOB1 followed MOB0's moved (X, Y) position.
+        assert_eq!(c.bus.system_ram[0x0127], c.bus.system_ram[0x011F]);
+        assert_eq!(c.bus.system_ram[0x0128], c.bus.system_ram[0x0120]);
+        assert!(c.bus.system_ram[0x011F] > 0x5000);
     }
 }

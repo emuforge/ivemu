@@ -2017,8 +2017,8 @@ impl Bus {
                 Some(120)
             }
             // $1AF4: Read the next EXEC music note word from `[$035F]`, advance `$035F`, and return
-            // its 12-bit AY-3-8914 tone period in `R0` (0 for rest/end) and duration code in `R2`.
-            // Boundary-verified against Bump 'n' Jump (`$D1A3`).
+            // its 12-bit AY-3-8914 tone period in `R0` (0 for rest/end), scaled duration in `R1`,
+            // and tempo multiplier in `R2`. Boundary-verified against Bump 'n' Jump (`$D1A3`).
             0x1AF4 => {
                 let mut ptr = self.system_ram[0x015F];
                 let mut extra_ticks: u16 = 0;
@@ -2053,7 +2053,8 @@ impl Bus {
                     _ => 32,
                 };
                 cpu.r[0] = period;
-                cpu.r[2] = if w == 0 { 0 } else { (extra_ticks + dur) * tempo };
+                cpu.r[1] = if w == 0 { 0 } else { (extra_ticks + dur) * tempo };
+                cpu.r[2] = tempo;
                 cpu.flag_s = (period & 0x8000) != 0;
                 cpu.flag_z = period == 0;
                 exec::return_r5(cpu);
@@ -2327,6 +2328,8 @@ impl Bus {
     /// its `$500C` bit-7 post-title hook or our clean built-in title screen.
     fn exec_boot_header(&mut self, cpu: &mut Cp1610, hdr_base: u16) {
         self.system_ram[0x00F0] = hdr_base.wrapping_add(0x14);
+        self.scratch_ram[0x02] = 0x03;
+        self.exec_state.frame_count = 0;
         let hdr = exec::parse_header_at(|a| self.read(a), hdr_base);
         self.exec_state.header = hdr;
 
@@ -2369,7 +2372,9 @@ impl Bus {
             let hdr = self.exec_state.header;
             self.apply_header_stic_defaults(hdr);
             self.init_game_exec_tables();
-            self.stic.write(0x20, 0, true);
+            // Leave the transition frame blanked while MAIN initializes BACKTAB/GRAM/ISR, matching
+            // real EXEC: the first RunningGame VBlank enables display ($0020) and latches $500E.
+            self.stic.display_enabled = false;
             cpu.r[6] = 0x02F1;
             self.write(cpu.r[6], exec::EXEC_MAIN_LOOP);
             cpu.r[6] = cpu.r[6].wrapping_add(1);
@@ -2422,6 +2427,9 @@ impl Bus {
             self.draw_backtab_text(6, &year_line, 6); // Yellow
             self.draw_backtab_text(9, "PRESS ANY KEY", 3); // Tan
         } else {
+            if self.live_exec_header().display_mode != 0 {
+                self.stic.write(0x21, 0, true);
+            }
             self.stic.write(0x20, 0, true); // Keep custom title screen enabled
         }
 
@@ -2589,13 +2597,18 @@ impl Bus {
     /// `PULR R7` instead of `JR R5`.
     fn exec_default_isr(&mut self, cpu: &mut Cp1610, pop_return: bool) {
         self.exec_state.frame_count = self.exec_state.frame_count.wrapping_add(1);
-        self.exec_state.sub_tick = (self.exec_state.sub_tick + 1) % 3;
+        let next_div = match self.scratch_ram[0x02] {
+            0 => 2,
+            v => v - 1,
+        };
+        self.scratch_ram[0x02] = next_div;
+        self.exec_state.sub_tick = next_div;
 
         // Keep STIC display enabled during VBlank while EXEC owns the screen.
         if self.exec_state.active_display {
             self.stic.write(0x20, 0, true);
         }
-        if self.exec_state.phase == ExecPhase::RunningGame
+        if matches!(self.exec_state.phase, ExecPhase::RunningGame | ExecPhase::PostTitleHook)
             && self.exec_state.frame_count == 1
             && self.live_exec_header().display_mode != 0
         {
@@ -2891,19 +2904,30 @@ impl Bus {
         let mob_base = live_hdr.mob_pic_base;
         let has_mob_pics = mob_base >= 0x4800 && self.cartridge.is_mapped(mob_base);
 
+        let linked_mask = self.scratch_ram[0x1A];
         for m in start..end.min(8) {
             let base = 0x011D + m * 8; // $031D - $0200
             let attr = self.system_ram[base];
             let desc = self.system_ram[base + 1];
             let mut x_fp = self.system_ram[base + 2];
             let mut y_fp = self.system_ram[base + 3];
+            if m > 0 && (linked_mask & (1u8 << m)) != 0 {
+                let prev_base = base - 8;
+                x_fp = self.system_ram[prev_base + 2];
+                y_fp = self.system_ram[prev_base + 3];
+                self.system_ram[base + 2] = x_fp;
+                self.system_ram[base + 3] = y_fp;
+            }
             let vel = self.system_ram[base + 4];
             let use_exec_gram = has_mob_pics && desc >= 0x4800 && self.cartridge.is_mapped(desc);
             if attr != 0 && (x_fp | y_fp) != 0 {
                 // Step packed `(vx_i8 << 8 | vy_i8)` velocity and `[base + 6]` step/timer
-                // countdowns on EXEC's 20 Hz tick for active objects (`desc != 0`). When a
-                // countdown reaches zero, stop homing motion (snapping to `[base + 7]`) and
-                // dispatch any ROM descriptor completion callback at `desc + 2`.
+                // countdowns on EXEC's 20 Hz tick for active objects (`desc != 0`).
+                // - Homing objects (`vel != 0`): decrement `[base + 6]` to `0`, stop velocity,
+                //   snap to `[base + 7]`, and fire `desc + 2` once.
+                // - Stationary/periodic objects (`vel == 0`): decrement `[base + 6]` while `> 1`;
+                //   once `[base + 6] == 1`, keep it at `1` and fire `desc + 2` on each 20 Hz tick
+                //   until the callback clears `[base + 6] = 0` or sets a new wait count.
                 if !via_bus && self.exec_state.sub_tick == 0 && desc != 0 {
                     if vel != 0 {
                         let vx = i32::from((vel >> 8) as u8 as i8) << 3;
@@ -2918,30 +2942,36 @@ impl Bus {
                     }
                     let steps = self.system_ram[base + 6];
                     if steps > 0 {
-                        let rem = steps - 1;
-                        self.system_ram[base + 6] = rem;
-                        if rem == 0 {
-                            if vel != 0 {
+                        let target = self.system_ram[base + 7];
+                        let fire = if target != 0 {
+                            let rem = steps - 1;
+                            self.system_ram[base + 6] = rem;
+                            if rem == 0 {
                                 self.system_ram[base + 4] = 0;
-                                let target = self.system_ram[base + 7];
-                                if target != 0 {
-                                    x_fp = target & 0xFF00;
-                                    y_fp = (target & 0x00FF) << 8;
-                                    self.system_ram[base + 2] = x_fp;
-                                    self.system_ram[base + 3] = y_fp;
-                                }
+                                x_fp = target & 0xFF00;
+                                y_fp = (target & 0x00FF) << 8;
+                                self.system_ram[base + 2] = x_fp;
+                                self.system_ram[base + 3] = y_fp;
+                                true
+                            } else {
+                                false
                             }
-                            if use_exec_gram {
-                                let cb = exec::read_bidecle(|a| self.read(a), desc.wrapping_add(2));
-                                if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
-                                    self.exec_state.push_pending_obj_cb((
-                                        cb,
-                                        m as u16,
-                                        0x031D + (m as u16) * 8,
-                                        0,
-                                        0,
-                                    ));
-                                }
+                        } else if steps > 1 {
+                            self.system_ram[base + 6] = steps - 1;
+                            false
+                        } else {
+                            true
+                        };
+                        if fire && use_exec_gram {
+                            let cb = exec::read_bidecle(|a| self.read(a), desc.wrapping_add(2));
+                            if cb >= 0x4800 && self.cartridge.is_mapped(cb) {
+                                self.exec_state.push_pending_obj_cb((
+                                    cb,
+                                    m as u16,
+                                    0x031D + (m as u16) * 8,
+                                    0,
+                                    0,
+                                ));
                             }
                         }
                     }
