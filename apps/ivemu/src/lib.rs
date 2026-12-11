@@ -7,19 +7,23 @@
 
 use forge_app::screen::Screen;
 use forge_app::standalone::{
-    Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting, Start, Values,
+    Axis, Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting, Start, Values,
 };
 use ivemu_core::{
     AUDIO_RATE, Cartridge, Console as Intv, Controller, Disc, HEIGHT, Input as Held, Region,
     Settings, WIDTH,
 };
 
+mod keypad;
+use keypad::KeypadOverlay;
+
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
 }
 
 /// Intellivision hand controller buttons mapped to the standard emuforge gamepad layout.
-static BUTTONS: [Button; 12] = [
+/// Holding `keypad` (`l2` / Left Trigger) opens the on-screen 3x4 keypad overlay.
+static BUTTONS: [Button; 13] = [
     button("up", "up"),
     button("down", "down"),
     button("left", "left"),
@@ -32,7 +36,19 @@ static BUTTONS: [Button; 12] = [
     button("key_1", "north"),
     button("key_2", "l1"),
     button("key_3", "r1"),
+    button("keypad", "l2"),
 ];
+
+/// Analog left stick axes for full 16-direction Intellivision disc input (and keypad navigation).
+static AXES: [Axis; 2] = [
+    Axis { names: ["disc_left", "disc_right"], pad: "left_x", keys: 32767 },
+    Axis { names: ["disc_down", "disc_up"], pad: "left_y", keys: 32767 },
+];
+
+/// Bit index of `keypad` (`l2`) in [`BUTTONS`].
+const KEYPAD_TRIGGER_BIT: u32 = 12;
+/// Bit index of `action_top` (`south`) in [`BUTTONS`], used to press the highlighted keypad key.
+const KEYPAD_CONFIRM_BIT: u32 = 4;
 
 /// Host keyboard keys mapped directly to Player 1's 12-key Intellivision keypad.
 /// Bit index corresponds to `Controller::keypad`: 0..=8 -> Keys 1..=9, 9 -> Clear, 10 -> 0, 11 -> Enter.
@@ -109,7 +125,8 @@ pub static EMULATOR: Emulator = Emulator {
     help: "\
 Disc: D-pad, left stick, or arrow keys
 Action buttons: south (top), west (bottom-left), east (bottom-right)
-Keypad: number keys 0-9, Backspace (Clear), Enter (Enter), or gamepad Start (Enter) / Select (Clear) / North (1)",
+On-screen keypad: hold L2 (left trigger), move with D-pad/left stick, press south (A/Cross)
+Quick keys: number keys 0-9, Backspace (Clear), Enter (Enter), or Start (Enter) / Select (Clear) / North (1)",
     load: |game, start| Ok(Box::new(Game::load(game, start)?)),
 };
 
@@ -148,6 +165,8 @@ struct Game {
     console: Intv,
     /// Player 1 keypad bitmask from the host keyboard.
     host_keypad: u16,
+    /// Per-player on-screen gamepad keypad overlays (Player 1 = index 0, Player 2 = index 1).
+    keypad_ui: [KeypadOverlay; 2],
     /// Raw cartridge bytes (used for savestate identity).
     data: Vec<u8>,
 }
@@ -163,10 +182,33 @@ impl Game {
         let intellivoice = start.settings()[1] == 0;
         let settings = Settings { region, ram_fill: 0, intellivoice };
         let console = Intv::from_cartridge(cartridge, &settings);
-        Ok(Self { console, host_keypad: 0, data: game.to_vec() })
+        Ok(Self {
+            console,
+            host_keypad: 0,
+            keypad_ui: [KeypadOverlay::default(), KeypadOverlay::default()],
+            data: game.to_vec(),
+        })
     }
 
-    fn controller_from(input: &Input, extra_keypad: u16) -> Controller {
+    fn controller_from(
+        input: &Input,
+        extra_keypad: u16,
+        overlay: &mut KeypadOverlay,
+    ) -> Controller {
+        let (overlay_open, overlay_keypad) =
+            overlay.update(input, KEYPAD_TRIGGER_BIT, KEYPAD_CONFIRM_BIT);
+        if overlay_open {
+            // While the keypad overlay is open, capture D-pad/stick/face buttons for keypad
+            // selection so the player does not accidentally steer or fire in the game.
+            return Controller {
+                disc: Disc::Neutral,
+                action_top: false,
+                action_left: false,
+                action_right: false,
+                keypad: extra_keypad | overlay_keypad,
+            };
+        }
+
         let b = input.buttons;
         let up = (b & (1 << 0)) != 0;
         let down = (b & (1 << 1)) != 0;
@@ -228,6 +270,10 @@ impl Console for Game {
         &HOST_KEYS
     }
 
+    fn axes(&self) -> &'static [Axis] {
+        &AXES
+    }
+
     fn set_keys(&mut self, held: u128) {
         let mut mask = 0u16;
         for (i, &(_, bit)) in KEYS.iter().enumerate() {
@@ -239,8 +285,8 @@ impl Console for Game {
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
-        let left = Self::controller_from(&input[0], self.host_keypad);
-        let right = Self::controller_from(&input[1], 0);
+        let left = Self::controller_from(&input[0], self.host_keypad, &mut self.keypad_ui[0]);
+        let right = Self::controller_from(&input[1], 0, &mut self.keypad_ui[1]);
         self.console.run_frame(Held { left, right });
         Ok(())
     }
@@ -253,6 +299,8 @@ impl Console for Game {
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let into = screen.pixels(WIDTH as u32, HEIGHT as u32);
         into.copy_from_slice(self.console.framebuffer());
+        self.keypad_ui[0].draw(into, WIDTH, HEIGHT, true);
+        self.keypad_ui[1].draw(into, WIDTH, HEIGHT, false);
         Ok(())
     }
 
@@ -332,5 +380,55 @@ mod tests {
                 "region {region_idx}: got {got_frames} stereo frames, expected ~{expected_frames}"
             );
         }
+    }
+
+    #[test]
+    fn keypad_overlay_captures_dpad_moves_cursor_presses_key_and_draws() {
+        let mut ui = KeypadOverlay::default();
+        let l2 = 1u32 << KEYPAD_TRIGGER_BIT;
+        let south = 1u32 << KEYPAD_CONFIRM_BIT;
+        let right = 1u32 << 3;
+        let down = 1u32 << 1;
+
+        // Open overlay on key 1 (0, 0).
+        let open = Input { buttons: l2, ..Input::default() };
+        let c0 = Game::controller_from(&open, 0, &mut ui);
+        assert!(ui.is_active());
+        assert_eq!(ui.cursor(), (0, 0));
+        assert_eq!(c0.disc, Disc::Neutral);
+        assert_eq!(c0.keypad, 0);
+
+        // Move right -> key 2 (0, 1), then down -> key 5 (1, 1); disc must remain Neutral.
+        let c1 =
+            Game::controller_from(&Input { buttons: l2 | right, ..Input::default() }, 0, &mut ui);
+        assert_eq!(ui.cursor(), (0, 1));
+        assert_eq!(c1.disc, Disc::Neutral);
+
+        let c2 =
+            Game::controller_from(&Input { buttons: l2 | down, ..Input::default() }, 0, &mut ui);
+        assert_eq!(ui.cursor(), (1, 1));
+        assert_eq!(c2.disc, Disc::Neutral);
+
+        // Press south (A) -> presses key 5 (bit 4) without triggering action_top.
+        let c3 =
+            Game::controller_from(&Input { buttons: l2 | south, ..Input::default() }, 0, &mut ui);
+        assert_eq!(c3.keypad, 1 << 4);
+        assert!(!c3.action_top);
+
+        // Drawing onto a blank framebuffer renders visible overlay pixels in the bottom-right.
+        let mut fb = vec![0u8; WIDTH * HEIGHT * 4];
+        ui.draw(&mut fb, WIDTH, HEIGHT, true);
+        assert!(fb.iter().any(|&b| b != 0));
+
+        // Releasing L2 closes overlay and restores normal disc/action control.
+        let c4 = Game::controller_from(
+            &Input { buttons: right | south, ..Input::default() },
+            0,
+            &mut ui,
+        );
+        assert!(!ui.is_active());
+        assert_eq!(c4.disc, Disc::E);
+        assert!(c4.action_top);
+        assert_eq!(c4.keypad, 0);
     }
 }
