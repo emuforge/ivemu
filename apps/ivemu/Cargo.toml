@@ -13,11 +13,19 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity"]
+default = ["activity", "palettes", "overscan", "audio_filter"]
 # Android's entry point (`android_main`), for this app's own APK. A front end that links several
 # cores into one library has its own, and turns this off (`default-features = false`).
 activity = []
+# Alternate and custom 16-color `.pal` Intellivision palettes (zero-cost when Standard NTSC).
+palettes = []
+# Overscan cropping (zero-cost when Off).
+overscan = ["dep:forge-extra-overscan"]
+# Optional analog low-pass audio filter (zero-cost when Off).
+audio_filter = []
 
 [dependencies]
 forge-app.workspace = true
+forge-keypad.workspace = true
 ivemu-core = { path = "../../crates/ivemu-core" }
+forge-extra-overscan = { workspace = true, optional = true }

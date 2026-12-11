@@ -17,5 +17,5 @@ name = "ivemu_wasm"
 crate-type = ["cdylib"]
 
 [dependencies]
-ivemu = { path = "../ivemu", default-features = false }
+ivemu = { path = "../ivemu", default-features = false, features = ["palettes", "overscan", "audio_filter"] }
 forge-wasm.workspace = true
