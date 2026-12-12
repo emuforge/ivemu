@@ -18,4 +18,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ivemu = { path = "../ivemu", default-features = false, features = ["palettes", "overscan", "audio_filter"] }
+forge-c.workspace = true
 forge-libretro.workspace = true

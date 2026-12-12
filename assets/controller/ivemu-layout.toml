@@ -1,0 +1,153 @@
+version = 1
+emulator = "ivemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.500
+y = 0.638
+r = 0.028
+analog = false
+
+[[control]]
+id = "down"
+label = "Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.500
+y = 0.862
+r = 0.028
+analog = false
+
+[[control]]
+id = "left"
+label = "Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.428
+y = 0.750
+r = 0.028
+analog = false
+
+[[control]]
+id = "right"
+label = "Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.573
+y = 0.750
+r = 0.028
+analog = false
+
+[[control]]
+id = "action_top"
+label = "Action Top"
+group = "shoulder"
+shape = "pill"
+x = 0.671
+y = 0.265
+w = 0.048
+h = 0.146
+analog = false
+
+[[control]]
+id = "action_left"
+label = "Action Left"
+group = "shoulder"
+shape = "pill"
+x = 0.329
+y = 0.442
+w = 0.048
+h = 0.146
+analog = false
+
+[[control]]
+id = "action_right"
+label = "Action Right"
+group = "shoulder"
+shape = "pill"
+x = 0.671
+y = 0.442
+w = 0.048
+h = 0.146
+analog = false
+
+[[control]]
+id = "key_1"
+label = "Key 1"
+group = "face"
+shape = "rect"
+x = 0.428
+y = 0.167
+w = 0.055
+h = 0.081
+analog = false
+
+[[control]]
+id = "key_2"
+label = "Key 2"
+group = "face"
+shape = "rect"
+x = 0.500
+y = 0.167
+w = 0.055
+h = 0.081
+analog = false
+
+[[control]]
+id = "key_3"
+label = "Key 3"
+group = "face"
+shape = "rect"
+x = 0.573
+y = 0.167
+w = 0.055
+h = 0.081
+analog = false
+
+[[control]]
+id = "clear"
+label = "Clear"
+group = "center"
+shape = "rect"
+x = 0.428
+y = 0.467
+w = 0.055
+h = 0.081
+analog = false
+
+[[control]]
+id = "enter"
+label = "Enter"
+group = "center"
+shape = "rect"
+x = 0.573
+y = 0.467
+w = 0.055
+h = 0.081
+analog = false
+
+[[control]]
+id = "keypad"
+label = "Keypad"
+group = "center"
+shape = "rect"
+x = 0.840
+y = 0.315
+w = 0.140
+h = 0.208
+analog = false
+
+[[stick]]
+id = "left"
+label = "16-Way Control Disc"
+x_axis = ["disc_left", "disc_right"]
+y_axis = ["disc_down", "disc_up"]
+press = ""
+x = 0.500
+y = 0.750
+r = 0.105
+gate = "circle"
