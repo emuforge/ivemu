@@ -18,6 +18,8 @@ jobs:
       attestations: write
     uses: emuforge/forge/.github/workflows/emulator-release.yml@main
     with:
+      linux_arm64: true
+      linux_musl: true
       macos: true
       windows: true
     # emuforge's key for the Android app, used only for a push to main.
