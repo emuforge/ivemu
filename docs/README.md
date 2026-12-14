@@ -1,11 +1,36 @@
 # ivemu
 
-An Intellivision emulator core in Rust, part of [emuforge](https://emuforge.org). These pages
-are for people who build it and work on it.
+ivemu is an Intellivision emulator core written in pure Rust. It opens cartridge images directly:
+no EXEC or GROM BIOS dump is required because ivemu includes our own open-source EXEC game-engine
+replacement and an original 256-card 8x8 GROM.
 
-- [Status](status.md): what works today
-- [Features](features.md): the base and the console's hardware, and what is there
-- [How it was made](how-it-was-made.md): clean-room process, sources, and boundaries
-- [Architecture](architecture.md): how it is put together, and how its parts talk to each other
-- [The hardware](hw/README.md): a page for each part of the console
-- [Development](development.md): how to build, check, and test it
+These pages are built from the `docs/` folder of [the repository](https://github.com/emuforge/ivemu)
+at `main`. Per-game test results live in the
+[compatibility database](https://emuforge.org/emulators/ivemu/compatibility/), never in these pages.
+
+## Using and building
+
+- **[Using ivemu](using.md)**: running games, 16-direction disc and keypad controls, menu settings, custom `.pal` palettes, extras, savestates, and platform notes.
+- **[Status](status.md)**: what subsystems and apps are implemented, commandments remaining, and known gaps.
+- **[Features](features.md)**: emuforge base features, Intellivision hardware coverage, and optional extras.
+- **[Development](development.md)**: building, `tools/check.sh`, `ivemu-dev`, `ivemu-lab`, and EXEC boundary watching.
+- **[Releasing](releasing.md)**: CI workflows, published artifacts for each platform, and local release builds.
+- **[Releases](releases.md)**: versioned release notes starting from the `0.1.0` alpha baseline.
+
+## Design
+
+- **[Architecture](architecture.md)**: crates, clocks, memory map, subsystem interactions, frame lifecycle, and walkthroughs.
+- **[Savestates](savestates.md)**: `forge-state` file envelope, `IVEM` v2 section layout, save/load protocol, and limitations.
+- **[How it was made](how-it-was-made.md)**: owner decisions, agent work, staged hardware and EXEC bring-up, and verification caveats.
+
+## Hardware and formats
+
+- **[The hardware](hw/README.md)**: system map linking [CP1610 CPU and memory map](hw/cpu.md),
+  [STIC (AY-3-8900)](hw/stic.md), [Sound (AY-3-8914 PSG)](hw/sound.md),
+  [Cartridges and memory maps](hw/cartridges.md), [Hand controllers](hw/input.md),
+  [Intellivoice (SP0256 / SPB640)](hw/ivoice.md), and [Built-in EXEC replacement](hw/exec.md).
+
+ivemu is our own implementation written from General Instrument data sheets, public hardware
+documentation, unit tests, and black-box boundary observations under the Mozilla Public License 2.0
+(`MPL-2.0`). Full credits are in [Attribution](../ATTRIBUTION.md). No game, EXEC, GROM, or
+Intellivoice RESROM bytes are included.

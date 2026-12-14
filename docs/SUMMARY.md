@@ -2,14 +2,20 @@
 
 [ivemu](README.md)
 
+# Using and building
+
+- [Using ivemu](using.md)
 - [Status](status.md)
 - [Features](features.md)
 - [Development](development.md)
-- [How it was made](how-it-was-made.md)
+- [Releasing](releasing.md)
+- [Releases](releases.md)
 
 # Design
 
 - [Architecture](architecture.md)
+- [Savestates](savestates.md)
+- [How it was made](how-it-was-made.md)
 
 # Hardware and formats
 

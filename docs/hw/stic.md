@@ -1,55 +1,67 @@
 # STIC video chip (AY-3-8900)
 
-The Standard Television Interface Chip (AY-3-8900) generates the Intellivision's `160×96` logical
-playfield (rendered at `320×192` active pixels inside a `352×224` RGBA8 framebuffer with a 16-pixel
-border so half-card MOB vertical resolution and horizontal smooth scrolling render accurately).
+Implemented in `crates/ivemu-core/src/stic.rs`, `grom.rs`, and `palette.rs`. The Standard
+Television Interface Chip (AY-3-8900) generates the Intellivision's `160x96` logical playfield,
+rendered at `320x192` active pixels inside a `352x224` RGBA8 framebuffer (16 px border on all four
+sides) so half-card MOB vertical resolution and horizontal smooth scrolling render accurately.
+
+## Register map (`$0000..$003F`)
+
+| Address | R/W | Name | Function |
+|---|---|---|---|
+| `$0000..$0007` | R/W | `MOB0..7 X` | X coordinate (`0..255`), `INTR` interaction (`bit 8`), `VISB` visibility (`bit 9`), `XSIZE` 2x width (`bit 10`) |
+| `$0008..$000F` | R/W | `MOB0..7 Y` | Y coordinate (`0..127`), `YRES` 16-row double-card (`bit 7`), `YSIZE2` (`bit 8`), `YSIZE4` (`bit 9`), `XFLIP` (`bit 10`), `YFLIP` (`bit 11`) |
+| `$0010..$0017` | R/W | `MOB0..7 A` | Foreground color (`bits 2:0` + `bit 12`), `GRAM` select (`bit 11`), card index (`bits 10:3`), behind-BG priority (`PRIO`, `bit 13`) |
+| `$0018..$001F` | R/W | `MOB0..7 C` | Collision flags: MOB-to-MOB (`bits 7:0`, self bit always `0`), MOB-to-BG (`bit 8`), MOB-to-Border (`bit 9`) |
+| `$0020` | R/W | `DISP_EN` | Writing any value during VBlank enables active display for the upcoming frame |
+| `$0021` | R / W | `MODE` | Reading selects **Color Stack** mode; writing selects **Foreground/Background** mode |
+| `$0028..$002B` | R/W | `CS0..CS3` | 4-entry Color Stack background colors (4-bit color `0..15`) |
+| `$002C` | R/W | `BORDER` | 4-bit border color (`0..15`) |
+| `$0030..$0031` | R/W | `DELAY_X`, `DELAY_Y` | Smooth playfield scroll offset (`0..7` logical pixels) |
+| `$0032` | R/W | `BORDER_EXT` | Bit 0 masks left 8 logical columns; bit 1 masks top 8 logical rows into border color |
 
 ## Display modes
 
-- **Color Stack mode** (selected by reading `$0021`, EXEC boot default):
-  - Each BACKTAB word (`$0200–$02EF`, 20 columns × 12 rows) selects a 6-bit GROM/GRAM card (256
-    GROM or 64 GRAM), a 4-bit foreground color (`0–15`), and bit 13 (`advance`) to increment the
-    4-entry Color Stack pointer (`$0028–$002B`).
-  - **Colored Squares sub-mode** (`bit 12 = 1`, `bit 11 = 0`): divides the 8×8 card into four 4×4
-    quadrants, each with a 3-bit color (`0–6`, or `7` for the current Color Stack color).
-- **Foreground/Background mode** (selected by writing `$0021`):
-  - Each BACKTAB word specifies a 3-bit foreground color (`0–7`), a 4-bit background color (`0–15`),
-    and a 6-bit card index (GROM 0–63 or GRAM 0–63).
+- **Color Stack mode** (read `$0021`, EXEC boot default): each 20x12 BACKTAB word (`$0200..$02EF`)
+  selects a GROM (0..255) or GRAM (0..63) card, a 4-bit foreground color (`0..15`), and `bit 13`
+  to advance the 4-entry Color Stack pointer (`CS0..CS3`). When `bit 12 = 1` and `bit 11 = 0`, the
+  card renders in **Colored Squares** sub-mode (four 4x4 quadrants, each color `0..6` or `7` for
+  the current Color Stack color).
+- **Foreground/Background mode** (write `$0021`): each BACKTAB word carries a 3-bit foreground
+  color (`0..7`), a 4-bit background color (`0..15`), and a 6-bit card index (GROM 0..63 or GRAM
+  0..63).
 
-## Moving Objects (MOBs)
+## Step-by-step walkthrough: VBlank handshake, rendering, and collisions
 
-Eight hardware sprites (`MOB 0–7`), configured via `$0000–$0017`:
+1. At frame cycle `0`, `Stic::start_vblank()` raises `INTRM` and clears `display_enabled_next`.
+2. During VBlank Period 1 (`0..2,900` cycles), the game's ISR updates MOB registers (`$0000..$0017`),
+   clears collision latches (`$0018..$001F`), and writes `$0020` to keep the screen on. During
+   VBlank Period 2 (`0..3,796` cycles), it updates GRAM tiles (`$3800..$39FF`).
+3. At cycle `3,796`, `Stic::end_vblank()` snapshots STIC registers and commits
+   `display_enabled_next`. If `$0020` was written, active display locks out CPU reads/writes to
+   STIC, GROM, and GRAM until the next VBlank; if `$0020` was not written (blanked screen), CPU
+   access remains unrestricted (used by loaders writing large GRAM batches).
+4. At frame end, `render_stic_frame()` draws BACKTAB with `DELAY_X`/`DELAY_Y` and `BORDER_EXT`,
+   evaluates all 8 MOBs (honoring half-card vertical resolution, `YSIZE2`/`YSIZE4`/`YRES`, flips,
+   and `PRIO`), and accumulates pixel-accurate MOB-MOB, MOB-BG, and MOB-Border collision bits into
+   `$0018..$001F` for the next VBlank ISR.
 
-- **X register (`$0000–$0007`):** X coordinate (`0–255`), visibility (`VISB`, bit 9), interaction
-  enable (`INTR`, bit 8), and 2× horizontal stretch (`XSIZE`, bit 10).
-- **Y register (`$0008–$000F`):** Y coordinate (`0–127`), half-card vertical resolution (`YRES`,
-  bit 7), 2×/4× vertical scaling (`YSIZE2` bit 8, `YSIZE4` bit 9), and `XFLIP`/`YFLIP` (bits
-  10–11).
-- **Attribute register (`$0010–$0017`):** 4-bit color, GROM/GRAM select, card number, and behind-BG
-  priority (`PRIO`, bit 13).
-- **Collision registers (`$0018–$001F`):** 10-bit flags for MOB-to-MOB (`bits 0–7`, self-bit
-  always 0), MOB-to-Background (`bit 8`), and MOB-to-Border (`bit 9`), accumulated during frame
-  rendering for interacting (`INTR = 1`) MOBs.
+## Palette and original 256-card GROM
 
-## Display enable, delay, and blanked-screen access
+- 16-color standard palette (`crates/ivemu-core/src/palette.rs`) derived from the GI AY-3-8915
+  color specification; `apps/ivemu` adds `Vibrant`, `Muted`, and custom `.pal` file overrides.
+- Original 256-card 8x8 GROM (`crates/ivemu-core/src/grom.rs`): cards `0..95` provide ASCII text,
+  and cards `96..255` provide clean geometric, line, slope, corner, and sprite tiles authored from
+  scratch in Rust.
 
-- Games must write `$0020` during VBlank every frame to enable active display.
-- Horizontal/vertical scroll delays (`$0030–$0031`, 0–7 pixels) and Border Extension (`$0032`, left
-  column and top row masking) shift and clip the playfield cleanly.
-- When active display is enabled (`$0020` written on the previous VBlank), STIC registers, GROM,
-  and GRAM are locked out during active display. When the screen is blanked, the STIC does not
-  fetch video memory and CPU access to STIC registers, GROM, and GRAM is unrestricted.
+## Sources
 
-## Palette and GROM
+- **General Instrument Corporation**, *AY-3-8900 STIC Data Sheet* and public Intellivision STIC
+  hardware documentation.
 
-- 16-color palette (`crates/ivemu-core/src/palette.rs`) derived from the GI AY-3-8915 color
-  specification.
-- 256-card 8×8 GROM (`crates/ivemu-core/src/grom.rs`) drawn from scratch in Rust: cards 0–95
-  cover standard ASCII, and cards 96–255 provide clean geometric, line, and sprite tiles matched
-  to their documented roles.
+## Known gaps and guesses
 
-## Sources and gaps
-
-- Implemented in `crates/ivemu-core/src/stic.rs` from General Instrument's AY-3-8900 datasheet
-  and public Intellivision hardware documentation.
-- Frame rendering occurs once per frame from VBlank-latched registers rather than per-scanline.
+- Frame rendering runs once per frame from VBlank-latched registers rather than per-scanline
+  (safe while display is enabled because hardware locks STIC registers during active display).
+- Upper GROM cards (`96..255`) are original artwork matched to documented geometric/sprite roles
+  rather than Mattel's copyrighted bitmaps.

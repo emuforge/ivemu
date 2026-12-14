@@ -126,7 +126,7 @@ Iterative boundary loops then built out each EXEC subsystem one verified contrac
   `$1041` secondary-header MOB cleanup, `$031B` active object pointer across callbacks, 20 Hz
   `desc + 6` bit-0 background and bit-accurate MOB-to-MOB collision dispatch, `[base + 5]` 6-bit
   animation accumulator stepping, `$1AF4` return registers, and deferred `$500E` FG/BG transitions.
-  In the app shell (`apps/ivemu/src/keypad.rs`), holding `L2`/`LT` opens a compact 3x4 on-screen
+  In the app shell (`apps/ivemu`, via `forge-keypad`), holding `L2`/`LT` opens a compact 3x4 on-screen
   Intellivision keypad navigated with the D-pad or left stick and pressed with South (`A`/`Cross`).
 
 ### 4. Hardware bugs caught by playtesting and closed-box cross-checks
