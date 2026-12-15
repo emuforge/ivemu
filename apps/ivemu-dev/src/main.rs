@@ -140,6 +140,65 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+fn fnv1a_i16(samples: &[i16]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &s in samples {
+        for b in s.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    h
+}
+
+fn hash_memory(console: &Console) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in &console.bus.scratch_ram {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    for &w in &console.bus.system_ram {
+        for b in w.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    for &b in &console.bus.gram {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+struct DevArgs {
+    path: String,
+    frames: usize,
+    out: Option<String>,
+}
+
+fn parse_dev_args(args: &[String], default_frames: usize) -> Option<DevArgs> {
+    let path = args.first()?.clone();
+    let mut frames = default_frames;
+    let mut out = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                i += 1;
+                frames = args.get(i)?.parse().ok()?;
+            }
+            "--out" => {
+                i += 1;
+                out = Some(args.get(i)?.clone());
+            }
+            "--headless" => {}
+            other => {
+                if let Ok(v) = other.parse::<usize>() {
+                    frames = v;
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(DevArgs { path, frames, out })
+}
+
 fn distinct_colors(fb: &[u8]) -> usize {
     let mut set: HashSet<[u8; 3]> = HashSet::new();
     for px in fb.as_chunks::<4>().0 {
@@ -546,40 +605,56 @@ fn cmd_callinfo(args: &[String]) -> ExitCode {
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else { return ExitCode::FAILURE };
-    let frames: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300);
-    let Ok(bytes) = fs::read(path) else { return ExitCode::FAILURE };
+    let Some(opts) = parse_dev_args(args, 300) else { return ExitCode::FAILURE };
+    let Ok(bytes) = fs::read(&opts.path) else { return ExitCode::FAILURE };
     let Ok(mut console) = Console::load(&bytes, &Settings::standard()) else {
-        return ExitCode::FAILURE;
+        return ExitCode::from(3);
     };
     let t0 = Instant::now();
-    for f in 0..frames {
+    for f in 0..opts.frames {
         console.run_frame(script_input(f));
     }
-    let us = t0.elapsed().as_micros() as f64 / frames.max(1) as f64;
+    let us = t0.elapsed().as_secs_f64() * 1e6 / opts.frames.max(1) as f64;
     let fb_hash = fnv1a(console.framebuffer());
-    let ram_hash = fnv1a(&console.bus.scratch_ram);
-    println!(
-        "frames={frames} us={us:.2} fb={fb_hash:016x} ram={ram_hash:016x} size={WIDTH}x{HEIGHT}"
-    );
+    let ram_hash = hash_memory(&console);
+    println!("{{\"us\":{us:.3},\"ram\":\"{ram_hash:016x}\",\"picture\":\"{fb_hash:016x}\"}}");
     ExitCode::SUCCESS
 }
 
 fn cmd_core(args: &[String]) -> ExitCode {
-    cmd_run(args)
+    let Some(opts) = parse_dev_args(args, 300) else { return ExitCode::FAILURE };
+    let Some(out) = opts.out.as_deref() else {
+        return cmd_run(args);
+    };
+    let Ok(bytes) = fs::read(&opts.path) else { return ExitCode::FAILURE };
+    let Ok(mut console) = Console::load(&bytes, &Settings::standard()) else {
+        return ExitCode::from(3);
+    };
+    let mut buf = Vec::with_capacity(opts.frames * 8);
+    for f in 0..opts.frames {
+        console.run_frame(script_input(f));
+        let mem = hash_memory(&console);
+        let snd = fnv1a_i16(console.audio_samples());
+        let combined = mem ^ snd.rotate_left(17);
+        buf.extend_from_slice(&combined.to_le_bytes());
+    }
+    if let Err(e) = fs::write(out, buf) {
+        eprintln!("{out}: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_reload(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else { return ExitCode::FAILURE };
-    let frames: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);
-    let Ok(bytes) = fs::read(path) else { return ExitCode::FAILURE };
+    let Some(opts) = parse_dev_args(args, 120) else { return ExitCode::FAILURE };
+    let Ok(bytes) = fs::read(&opts.path) else { return ExitCode::FAILURE };
     let Ok(mut a) = Console::load(&bytes, &Settings::standard()) else {
-        return ExitCode::FAILURE;
+        return ExitCode::from(3);
     };
     let Ok(mut b) = Console::load(&bytes, &Settings::standard()) else {
-        return ExitCode::FAILURE;
+        return ExitCode::from(3);
     };
-    let mid = frames / 2;
+    let mid = (opts.frames / 2).max(1);
     for f in 0..mid {
         a.run_frame(script_input(f));
     }
@@ -588,29 +663,53 @@ fn cmd_reload(args: &[String]) -> ExitCode {
         eprintln!("load_state failed: {e}");
         return ExitCode::FAILURE;
     }
-    for f in mid..frames {
+    for f in mid..opts.frames {
         a.run_frame(script_input(f));
         b.run_frame(script_input(f));
-        if a.framebuffer() != b.framebuffer() || a.audio_samples() != b.audio_samples() {
+        if a.framebuffer() != b.framebuffer()
+            || a.audio_samples() != b.audio_samples()
+            || hash_memory(&a) != hash_memory(&b)
+        {
             eprintln!("reload diverged at frame {f}");
             return ExitCode::FAILURE;
         }
     }
-    println!("reload ok ({frames} frames, state={} bytes)", snap.len());
+    println!("reload ok ({} frames, state={} bytes)", opts.frames, snap.len());
     ExitCode::SUCCESS
 }
 
 fn cmd_verify(args: &[String]) -> ExitCode {
-    let Some(path) = args.first() else { return ExitCode::FAILURE };
-    let frames: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(60);
-    let Ok(bytes) = fs::read(path) else { return ExitCode::FAILURE };
+    let Some(opts) = parse_dev_args(args, 60) else { return ExitCode::FAILURE };
+    let Ok(bytes) = fs::read(&opts.path) else { return ExitCode::FAILURE };
+    if let Some(out) = opts.out.as_deref() {
+        let Ok(mut console) = Console::load(&bytes, &Settings::standard()) else {
+            return ExitCode::from(3);
+        };
+        let mut buf = Vec::with_capacity(opts.frames * 32);
+        for f in 0..opts.frames {
+            console.run_frame(script_input(f));
+            let mem = hash_memory(&console);
+            let pic = fnv1a(console.framebuffer());
+            let snd = fnv1a_i16(console.audio_samples());
+            let st = fnv1a(&console.save_state());
+            buf.extend_from_slice(&mem.to_le_bytes());
+            buf.extend_from_slice(&pic.to_le_bytes());
+            buf.extend_from_slice(&snd.to_le_bytes());
+            buf.extend_from_slice(&st.to_le_bytes());
+        }
+        if let Err(e) = fs::write(out, buf) {
+            eprintln!("{out}: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let Ok(mut a) = Console::load(&bytes, &Settings::standard()) else {
-        return ExitCode::FAILURE;
+        return ExitCode::from(3);
     };
     let Ok(mut b) = Console::load(&bytes, &Settings::standard()) else {
-        return ExitCode::FAILURE;
+        return ExitCode::from(3);
     };
-    for f in 0..frames {
+    for f in 0..opts.frames {
         a.run_frame(script_input(f));
         b.run_frame_stepped(script_input(f), &mut |_, _| {});
         if a.framebuffer() != b.framebuffer() || a.audio_samples() != b.audio_samples() {
@@ -618,7 +717,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    println!("verify ok ({frames} frames)");
+    println!("verify ok ({} frames)", opts.frames);
     ExitCode::SUCCESS
 }
 
