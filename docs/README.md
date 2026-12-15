@@ -21,6 +21,7 @@ at `main`. Per-game test results live in the
 
 - **[Architecture](architecture.md)**: crates, clocks, memory map, subsystem interactions, frame lifecycle, and walkthroughs.
 - **[Savestates](savestates.md)**: `forge-state` file envelope, `IVEM` v2 section layout, save/load protocol, and limitations.
+- **[Performance](performance.md)**: bit-exact STIC and cartridge bus optimizations, methodology, and measured A/B timings.
 - **[How it was made](how-it-was-made.md)**: owner decisions, agent work, staged hardware and EXEC bring-up, and verification caveats.
 
 ## Hardware and formats

@@ -22,7 +22,10 @@ and black-box boundary observations rather than ported from another Intellivisio
 - **Pure-Rust CP1610, STIC, and Intellivoice core:** custom 10-bit CP1610 CPU (`iv-cp1610`),
   pixel-accurate STIC Color Stack, Foreground/Background, Colored Squares, and MOB collisions,
   structural PCB layout inference for headerless ROMs, and SP0256/SPB640 Intellivoice LPC-12
-  hardware ([Architecture](architecture.md)).
+  hardware ([Architecture](architecture.md)). Bit-exact STIC playfield packing and cartridge
+  fetch fast paths cut frame time by 54.7% (2.21x geometric mean speedup across 10 diverse titles,
+  24.9 to 65.0 us/frame on Ryzen 9 5950X, 0 frame diffs across 2,400 frames per title;
+  [Performance](performance.md)).
 - **Shared AY-3-8914 PSG support in `forge-ym2149`:** General Instrument's 16-step envelope,
   logarithmic DAC curve, period-0 wrap, shuffled register layout, and controller I/O ports
   ([Sound](hw/sound.md)).
