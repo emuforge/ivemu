@@ -3427,14 +3427,22 @@ impl Bus {
 }
 
 impl CpuBus for Bus {
+    #[inline]
     fn fetch(&mut self, addr: u16) -> u16 {
+        if addr >= 0x4000 {
+            return self.cartridge.read(addr).unwrap_or(0xFFFF);
+        }
         if (0x1000..=0x1FFF).contains(&addr) {
             return self.exec_rom[usize::from(addr - 0x1000)] & 0x03FF;
         }
         self.read(addr)
     }
 
+    #[inline]
     fn read(&mut self, addr: u16) -> u16 {
+        if addr >= 0x4000 {
+            return self.cartridge.read(addr).unwrap_or(0xFFFF);
+        }
         let blanked = !self.stic.is_display_active();
         let stic_ok = self.in_vblank1 || blanked;
         let gram_ok = self.in_vblank || blanked;

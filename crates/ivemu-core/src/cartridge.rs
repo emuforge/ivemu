@@ -62,7 +62,7 @@ struct PagedSlot {
 #[derive(Clone, Debug)]
 pub struct Cartridge {
     /// Flat 64K-word storage backing fixed ROM, Intellicart bank image, and cartridge RAM.
-    mem: Vec<u16>,
+    mem: Box<[u16; 65536]>,
     /// Per-256-word-page attributes (`256` pages covering `$0000..=$FFFF`).
     attrs: [PageAttr; 256],
     /// Intellicart bank-switch registers (`$0040..=$005F`, 32 × 2K-word regions).
@@ -71,6 +71,8 @@ pub struct Cartridge {
     icart_enabled: bool,
     /// Optional Mattel/ECS `$xFFF` page-switched 4K blocks.
     paged_slots: Vec<PagedSlot>,
+    /// Bitmask of 4K blocks (`1 << (addr >> 12)`) that have Mattel/ECS page switching.
+    paged_block_mask: u16,
     /// Number of 16-bit ROM words loaded from the image (for diagnostics).
     rom_words: usize,
     /// Human-readable description of the detected memory layout.
@@ -494,12 +496,15 @@ impl Cartridge {
 
     /// Creates an empty unmapped cartridge.
     fn empty(layout_name: &'static str) -> Self {
+        let mem: Box<[u16; 65536]> =
+            vec![0xFFFFu16; 65536].into_boxed_slice().try_into().expect("65536 words");
         Self {
-            mem: vec![0xFFFFu16; 65536],
+            mem,
             attrs: [PageAttr::default(); 256],
             icart_banks: [0; 32],
             icart_enabled: false,
             paged_slots: Vec::new(),
+            paged_block_mask: 0,
             rom_words: 0,
             layout_name,
         }
@@ -520,6 +525,9 @@ impl Cartridge {
 
     /// Adds a Mattel/ECS `$xFFF`-paged 4K block.
     fn add_paged_block(&mut self, block: u8, page: u8, data: Vec<u16>) {
+        if block < 16 {
+            self.paged_block_mask |= 1u16 << block;
+        }
         if let Some(slot) = self.paged_slots.iter_mut().find(|s| s.block == block) {
             slot.pages.push((page, data));
         } else {
@@ -540,30 +548,42 @@ impl Cartridge {
     }
 
     /// Returns `true` if the cartridge provides readable ROM or RAM at `addr`.
+    #[inline]
     #[must_use]
     pub fn is_mapped(&self, addr: u16) -> bool {
         let block = (addr >> 12) as u8;
-        if let Some(slot) = self.paged_slots.iter().find(|s| s.block == block) {
+        if (self.paged_block_mask & (1u16 << block)) != 0
+            && let Some(slot) = self.paged_slots.iter().find(|s| s.block == block)
+        {
             return slot.pages.iter().any(|(p, _)| *p == slot.active_page);
         }
         self.attrs[usize::from(addr >> 8)].readable
     }
 
-    /// Reads a 16-bit word from the cartridge, returning `None` if unmapped.
-    #[must_use]
-    pub fn read(&self, addr: u16) -> Option<u16> {
-        let block = (addr >> 12) as u8;
+    #[cold]
+    fn read_paged(&self, block: u8, addr: u16) -> Option<u16> {
         if let Some(slot) = self.paged_slots.iter().find(|s| s.block == block) {
             if let Some((_, data)) = slot.pages.iter().find(|(p, _)| *p == slot.active_page) {
                 return Some(data[usize::from(addr & 0x0FFF)]);
             }
             return None;
         }
+        None
+    }
+
+    /// Reads a 16-bit word from the cartridge, returning `None` if unmapped.
+    #[inline]
+    #[must_use]
+    pub fn read(&self, addr: u16) -> Option<u16> {
+        let block = (addr >> 12) as u8;
+        if (self.paged_block_mask & (1u16 << block)) != 0 {
+            return self.read_paged(block, addr);
+        }
         let attr = self.attrs[usize::from(addr >> 8)];
         if !attr.readable {
             return None;
         }
-        let target = if attr.banked && self.icart_enabled {
+        let target = if self.icart_enabled && attr.banked {
             let reg = self.icart_banks[usize::from(addr >> 11)];
             ((usize::from(reg) << 8) + usize::from(addr & 0x07FF)) & 0xFFFF
         } else {
@@ -905,5 +925,31 @@ mod tests {
         chess_cart.write(0xD008, 0x125A);
         assert_eq!(chess_cart.read(0xD008), Some(0x005A));
         assert_eq!(chess_cart.read(0xD400), None);
+    }
+
+    #[test]
+    fn paged_block_mask_routes_paged_blocks_and_preserves_unpaged_fast_path() {
+        let mut cart = Cartridge::empty("paged-test");
+        cart.map_rom_slice(0x5000, &[0x1234, 0x5678]);
+        let mut page0 = vec![0x0000u16; 4096];
+        let mut page1 = vec![0x0000u16; 4096];
+        page0[0x0010] = 0x0AAA;
+        page1[0x0010] = 0x0BBB;
+        cart.add_paged_block(0xF, 0, page0);
+        cart.add_paged_block(0xF, 1, page1);
+
+        assert_eq!(cart.paged_block_mask, 1u16 << 0xF);
+        assert_eq!(cart.read(0x5000), Some(0x1234));
+        assert_eq!(cart.read(0x6000), None);
+        assert!(cart.is_mapped(0xF010));
+        assert_eq!(cart.read(0xF010), Some(0x0AAA));
+
+        // Flip block $F to page 1 via $FA51 write to $FFFF.
+        cart.write(0xFFFF, 0xFA51);
+        assert_eq!(cart.read(0xF010), Some(0x0BBB));
+        // Unmapped page 2 returns None.
+        cart.write(0xFFFF, 0xFA52);
+        assert!(!cart.is_mapped(0xF010));
+        assert_eq!(cart.read(0xF010), None);
     }
 }
