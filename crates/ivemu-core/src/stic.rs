@@ -35,6 +35,25 @@ const BORDER_X_OUT: usize = 16;
 /// Top/bottom border in output scanlines (`8` STIC rows × 2).
 const BORDER_Y_OUT: usize = 16;
 
+/// Packed playfield cell bits: low 4 bits = palette color (`0..=15`).
+const COLOR_MASK: u8 = 0x0F;
+/// Packed playfield cell bit: BACKTAB pixel is foreground (for MOB priority and collision).
+const FG_BIT: u8 = 0x10;
+/// Packed playfield cell bit: a higher-priority visible MOB already drew at this pixel.
+const MOB_DRAWN_BIT: u8 = 0x20;
+
+/// Pre-doubled RGBA8 pixel pairs (`[R, G, B, A, R, G, B, A]`) for each of the 16 STIC colors.
+const DOUBLE_RGBA: [[u8; 8]; 16] = {
+    let mut table = [[0u8; 8]; 16];
+    let mut i = 0;
+    while i < 16 {
+        let c = palette::PALETTE_RGBA[i];
+        table[i] = [c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]];
+        i += 1;
+    }
+    table
+};
+
 /// Video region standard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Region {
@@ -226,14 +245,12 @@ impl Stic {
     /// and `gram` (512 bytes), and updates MOB collision registers (`$0018`–`$001F`).
     pub fn render_frame(&mut self, backtab: &[u16; 240], grom: &[u8; 2048], gram: &[u8; 512]) {
         let border_color = (self.latched_regs[0x2C] & 0x0F) as u8;
-        let border_rgba = palette::rgba(border_color);
-
-        // Fill entire framebuffer with the border color first.
-        for px in self.framebuffer.as_chunks_mut::<4>().0 {
-            *px = border_rgba;
-        }
+        let border_pair = DOUBLE_RGBA[usize::from(border_color)];
 
         if !self.latched_display_enabled {
+            for px in self.framebuffer.as_chunks_mut::<8>().0 {
+                *px = border_pair;
+            }
             return;
         }
 
@@ -243,18 +260,18 @@ impl Stic {
         let mask_left = (ext & 0x01) != 0;
         let mask_top = (ext & 0x02) != 0;
 
-        // Playfield color buffer (`PLAY_W * PLAY_H`) and foreground-pixel mask for MOB priority
-        // and MOB-to-background collision detection.
-        let mut bg_color = [border_color; PLAY_W * PLAY_H];
-        let mut bg_fg = [false; PLAY_W * PLAY_H];
+        // Single packed playfield buffer (`PLAY_W * PLAY_H`):
+        // bits 0..4 = current pixel color, bit 4 = BACKTAB foreground, bit 5 = visible MOB drawn.
+        let mut playfield = [border_color; PLAY_W * PLAY_H];
 
         // 1. Render 20x12 BACKTAB cards into the scrolled playfield.
         let mut cs_idx: usize = 0;
         for row in 0..12usize {
+            let base_y = row * 16 + delay_y;
+            let row_base = row * 20;
             for col in 0..20usize {
-                let word = backtab[row * 20 + col];
+                let word = backtab[row_base + col];
                 let base_x = col * 8 + delay_x;
-                let base_y = row * 16 + delay_y;
 
                 if !self.latched_fg_bg_mode {
                     // Color Stack mode (or Colored Squares when bit 12=1 and bit 11=0).
@@ -264,33 +281,26 @@ impl Stic {
                     if !is_gram && bit12 {
                         // Colored Squares mode: four 4x4 (4x8 half-line) quadrants.
                         let cs_color = (self.latched_regs[0x28 + cs_idx] & 0x0F) as u8;
-                        let quads = [
-                            (word & 0x0007) as u8,
-                            ((word >> 3) & 0x0007) as u8,
-                            ((word >> 6) & 0x0007) as u8,
-                            (((word >> 9) & 0x0003) | ((word >> 11) & 0x0004)) as u8,
-                        ];
-                        for py in 0..16usize {
+                        let cell = |qc: u8| if qc == 7 { cs_color } else { qc | FG_BIT };
+                        let q0 = cell((word & 0x0007) as u8);
+                        let q1 = cell(((word >> 3) & 0x0007) as u8);
+                        let q2 = cell(((word >> 6) & 0x0007) as u8);
+                        let q3 = cell((((word >> 9) & 0x0003) | ((word >> 11) & 0x0004)) as u8);
+                        let top_row = [q0, q0, q0, q0, q1, q1, q1, q1];
+                        let bot_row = [q2, q2, q2, q2, q3, q3, q3, q3];
+                        let w = 8.min(PLAY_W.saturating_sub(base_x));
+                        for py in 0..8usize {
                             let sy = base_y + py;
-                            if sy >= PLAY_H {
-                                continue;
+                            if sy < PLAY_H {
+                                let off = sy * PLAY_W + base_x;
+                                playfield[off..off + w].copy_from_slice(&top_row[..w]);
                             }
-                            let qy = usize::from(py >= 8);
-                            for px in 0..8usize {
-                                let sx = base_x + px;
-                                if sx >= PLAY_W {
-                                    continue;
-                                }
-                                let qx = usize::from(px >= 4);
-                                let qc = quads[qy * 2 + qx];
-                                let idx = sy * PLAY_W + sx;
-                                if qc == 7 {
-                                    bg_color[idx] = cs_color;
-                                    bg_fg[idx] = false;
-                                } else {
-                                    bg_color[idx] = qc;
-                                    bg_fg[idx] = true;
-                                }
+                        }
+                        for py in 8..16usize {
+                            let sy = base_y + py;
+                            if sy < PLAY_H {
+                                let off = sy * PLAY_W + base_x;
+                                playfield[off..off + w].copy_from_slice(&bot_row[..w]);
                             }
                         }
                     } else {
@@ -306,8 +316,7 @@ impl Stic {
                             ((word >> 3) & 0xFF) as usize
                         };
                         draw_card_to_playfield(
-                            &mut bg_color,
-                            &mut bg_fg,
+                            &mut playfield,
                             base_x,
                             base_y,
                             fg,
@@ -327,8 +336,7 @@ impl Stic {
                     let is_gram = (word & 0x0800) != 0;
                     let card = ((word >> 3) & 0x3F) as usize;
                     draw_card_to_playfield(
-                        &mut bg_color,
-                        &mut bg_fg,
+                        &mut playfield,
                         base_x,
                         base_y,
                         fg,
@@ -342,28 +350,117 @@ impl Stic {
             }
         }
 
-        // Apply border extension masking (left 8px column and/or top 8 rows = 16 half-lines).
+        // Apply border extension masking (left 8px column, right column 159, and/or top 16 half-lines).
         let min_x = if mask_left { 8 } else { 0 };
         let min_y = if mask_top { 16 } else { 0 };
         let max_x = PLAY_W - 1; // Column 159 is border on NTSC STIC (159 visible active cols)
         let max_y = PLAY_H;
 
-        for sy in 0..PLAY_H {
-            for sx in 0..PLAY_W {
-                if sx < min_x || sx >= max_x || sy < min_y {
-                    let idx = sy * PLAY_W + sx;
-                    bg_color[idx] = border_color;
-                    bg_fg[idx] = false;
+        if min_y > 0 {
+            playfield[..min_y * PLAY_W].fill(border_color);
+        }
+        for sy in min_y..PLAY_H {
+            let row_off = sy * PLAY_W;
+            if min_x > 0 {
+                playfield[row_off..row_off + min_x].fill(border_color);
+            }
+            playfield[row_off + max_x] = border_color;
+        }
+
+        // 2. Render 8 MOBs and evaluate hardware collisions.
+        // Only allocate the 30 KB MOB-to-MOB interaction buffer when at least two MOBs can
+        // interact on this frame.
+        let mut interacting_mobs = 0u8;
+        let mut active_mobs = 0u8;
+        for &xreg in &self.latched_regs[..8] {
+            if (xreg & 0x00FF) != 0 {
+                if (xreg & 0x0100) != 0 {
+                    interacting_mobs += 1;
+                }
+                if (xreg & 0x0300) != 0 {
+                    active_mobs += 1;
                 }
             }
         }
 
-        // 2. Render 8 MOBs and evaluate hardware collisions.
-        // `mob_mask[idx]` records which interacting MOBs (`bit i`) have an opaque pixel at `(sx, sy)`.
-        let mut mob_interact = [0u8; PLAY_W * PLAY_H];
-        let mut final_color = bg_color;
-        let mut mob_drawn = [false; PLAY_W * PLAY_H];
+        if active_mobs > 0 {
+            let new_coll = if interacting_mobs >= 2 {
+                let mut mob_interact = [0u8; PLAY_W * PLAY_H];
+                self.render_mobs(
+                    &mut playfield,
+                    Some(&mut mob_interact),
+                    grom,
+                    gram,
+                    delay_x,
+                    delay_y,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                )
+            } else {
+                self.render_mobs(
+                    &mut playfield,
+                    None,
+                    grom,
+                    gram,
+                    delay_x,
+                    delay_y,
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                )
+            };
 
+            for (m, &bits) in new_coll.iter().enumerate() {
+                self.regs[0x18 + m] = (self.regs[0x18 + m] | bits) & !(1u16 << m) & 0x03FF;
+            }
+        }
+
+        // 3. Fill top/bottom border bands and blit 160x192 playfield with left/right borders into
+        // the 352x224 RGBA8 framebuffer (2x horizontal).
+        let top_bytes = BORDER_Y_OUT * WIDTH * 4;
+        for px in self.framebuffer[..top_bytes].as_chunks_mut::<8>().0 {
+            *px = border_pair;
+        }
+        let bottom_start = (BORDER_Y_OUT + PLAY_H) * WIDTH * 4;
+        for px in self.framebuffer[bottom_start..].as_chunks_mut::<8>().0 {
+            *px = border_pair;
+        }
+
+        const LEFT_PAIRS: usize = BORDER_X_OUT / 2;
+        const ROW_PAIRS: usize = WIDTH / 2;
+        let active_fb = &mut self.framebuffer[top_bytes..bottom_start];
+        for (dst_row, src_row) in active_fb
+            .as_chunks_mut::<{ WIDTH * 4 }>()
+            .0
+            .iter_mut()
+            .zip(playfield.as_chunks::<PLAY_W>().0)
+        {
+            let pairs = dst_row.as_chunks_mut::<8>().0;
+            pairs[..LEFT_PAIRS].fill(border_pair);
+            for (dst, &cell) in pairs[LEFT_PAIRS..LEFT_PAIRS + PLAY_W].iter_mut().zip(src_row) {
+                *dst = DOUBLE_RGBA[usize::from(cell & COLOR_MASK)];
+            }
+            pairs[LEFT_PAIRS + PLAY_W..ROW_PAIRS].fill(border_pair);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mobs(
+        &self,
+        playfield: &mut [u8; PLAY_W * PLAY_H],
+        mut mob_interact: Option<&mut [u8; PLAY_W * PLAY_H]>,
+        grom: &[u8; 2048],
+        gram: &[u8; 512],
+        delay_x: usize,
+        delay_y: usize,
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+    ) -> [u16; 8] {
         // Track collisions accumulated during this frame; ORed into live `self.regs[0x18..=0x1F]`
         // (STIC collision bits are sticky until cleared by software during VBlank).
         let mut new_coll = [0u16; 8];
@@ -466,28 +563,34 @@ impl Stic {
                             }
 
                             let idx = (py as usize) * PLAY_W + (px as usize);
+                            let cell = playfield[idx];
 
                             if interact {
-                                if bg_fg[idx] {
+                                if (cell & FG_BIT) != 0 {
                                     new_coll[m] |= 0x0100;
                                 }
-                                let prev = mob_interact[idx];
-                                if prev != 0 {
-                                    new_coll[m] |= u16::from(prev);
-                                    for (other, slot) in new_coll.iter_mut().enumerate().take(m) {
-                                        if (prev & (1 << other)) != 0 {
-                                            *slot |= 1u16 << m;
+                                if let Some(mi) = mob_interact.as_deref_mut() {
+                                    let prev = mi[idx];
+                                    if prev != 0 {
+                                        new_coll[m] |= u16::from(prev);
+                                        for (other, slot) in new_coll.iter_mut().enumerate().take(m)
+                                        {
+                                            if (prev & (1 << other)) != 0 {
+                                                *slot |= 1u16 << m;
+                                            }
                                         }
                                     }
+                                    mi[idx] = prev | (1u8 << m);
                                 }
-                                mob_interact[idx] |= 1u8 << m;
                             }
 
-                            if visible && !mob_drawn[idx] {
-                                mob_drawn[idx] = true;
-                                if !behind_bg || !bg_fg[idx] {
-                                    final_color[idx] = color;
-                                }
+                            if visible && (cell & MOB_DRAWN_BIT) == 0 {
+                                let new_color = if !behind_bg || (cell & FG_BIT) == 0 {
+                                    color
+                                } else {
+                                    cell & COLOR_MASK
+                                };
+                                playfield[idx] = (cell & FG_BIT) | MOB_DRAWN_BIT | new_color;
                             }
                         }
                     }
@@ -495,30 +598,16 @@ impl Stic {
             }
         }
 
-        for (m, &bits) in new_coll.iter().enumerate() {
-            self.regs[0x18 + m] = (self.regs[0x18 + m] | bits) & !(1u16 << m) & 0x03FF;
-        }
-
-        // 3. Blit 160x192 playfield into the 352x224 RGBA8 framebuffer (2x horizontal).
-        for sy in 0..PLAY_H {
-            let out_y = BORDER_Y_OUT + sy;
-            let dst_row = out_y * WIDTH * 4;
-            let src_row = sy * PLAY_W;
-            for sx in 0..PLAY_W {
-                let c = palette::rgba(final_color[src_row + sx]);
-                let dst = dst_row + (BORDER_X_OUT + sx * 2) * 4;
-                self.framebuffer[dst..dst + 4].copy_from_slice(&c);
-                self.framebuffer[dst + 4..dst + 8].copy_from_slice(&c);
-            }
-        }
+        new_coll
     }
 }
 
-/// Draws a single 8×8 card (8×16 half-lines) into the playfield buffers.
+/// Draws a single 8×8 card (8×16 half-lines) into the packed playfield buffer, decoding each
+/// 8-pixel row once and duplicating it across both half-lines.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn draw_card_to_playfield(
-    bg_color: &mut [u8; PLAY_W * PLAY_H],
-    bg_fg: &mut [bool; PLAY_W * PLAY_H],
+    playfield: &mut [u8; PLAY_W * PLAY_H],
     base_x: usize,
     base_y: usize,
     fg: u8,
@@ -528,23 +617,52 @@ fn draw_card_to_playfield(
     grom: &[u8; 2048],
     gram: &[u8; 512],
 ) {
+    let fg_cell = fg | FG_BIT;
     let glyph_base = card * 8;
-    for row in 0..8usize {
-        let bits = if is_gram { gram[glyph_base + row] } else { grom[glyph_base + row] };
-        for sub in 0..2usize {
-            let sy = base_y + row * 2 + sub;
-            if sy >= PLAY_H {
-                continue;
+    let glyph =
+        if is_gram { &gram[glyph_base..glyph_base + 8] } else { &grom[glyph_base..glyph_base + 8] };
+
+    if base_x + 8 <= PLAY_W && base_y + 16 <= PLAY_H {
+        for (row, &bits) in glyph.iter().enumerate() {
+            let line = [
+                if (bits & 0x80) != 0 { fg_cell } else { bg },
+                if (bits & 0x40) != 0 { fg_cell } else { bg },
+                if (bits & 0x20) != 0 { fg_cell } else { bg },
+                if (bits & 0x10) != 0 { fg_cell } else { bg },
+                if (bits & 0x08) != 0 { fg_cell } else { bg },
+                if (bits & 0x04) != 0 { fg_cell } else { bg },
+                if (bits & 0x02) != 0 { fg_cell } else { bg },
+                if (bits & 0x01) != 0 { fg_cell } else { bg },
+            ];
+            let off0 = (base_y + row * 2) * PLAY_W + base_x;
+            playfield[off0..off0 + 8].copy_from_slice(&line);
+            playfield[off0 + PLAY_W..off0 + PLAY_W + 8].copy_from_slice(&line);
+        }
+    } else {
+        let w = 8.min(PLAY_W.saturating_sub(base_x));
+        if w == 0 {
+            return;
+        }
+        for (row, &bits) in glyph.iter().enumerate() {
+            let line = [
+                if (bits & 0x80) != 0 { fg_cell } else { bg },
+                if (bits & 0x40) != 0 { fg_cell } else { bg },
+                if (bits & 0x20) != 0 { fg_cell } else { bg },
+                if (bits & 0x10) != 0 { fg_cell } else { bg },
+                if (bits & 0x08) != 0 { fg_cell } else { bg },
+                if (bits & 0x04) != 0 { fg_cell } else { bg },
+                if (bits & 0x02) != 0 { fg_cell } else { bg },
+                if (bits & 0x01) != 0 { fg_cell } else { bg },
+            ];
+            let sy0 = base_y + row * 2;
+            if sy0 < PLAY_H {
+                let off0 = sy0 * PLAY_W + base_x;
+                playfield[off0..off0 + w].copy_from_slice(&line[..w]);
             }
-            let row_off = sy * PLAY_W;
-            for col in 0..8usize {
-                let sx = base_x + col;
-                if sx >= PLAY_W {
-                    continue;
-                }
-                let is_fg = ((bits >> (7 - col)) & 1) != 0;
-                bg_color[row_off + sx] = if is_fg { fg } else { bg };
-                bg_fg[row_off + sx] = is_fg;
+            let sy1 = sy0 + 1;
+            if sy1 < PLAY_H {
+                let off1 = sy1 * PLAY_W + base_x;
+                playfield[off1..off1 + w].copy_from_slice(&line[..w]);
             }
         }
     }
@@ -682,5 +800,49 @@ mod tests {
         stic.start_vblank();
         stic.end_vblank();
         assert!(!stic.is_display_active());
+    }
+
+    #[test]
+    fn packed_playfield_handles_scroll_borders_colored_squares_and_behind_bg_mobs() {
+        let mut stic = Stic::new(Region::Ntsc);
+        let grom = build_grom();
+        let gram = [0xFFu8; 512];
+        let mut backtab = [0u16; 240];
+        // Colored Squares card at (row 1, col 1): bit 12=1, bit 11=0, q0=2(Red), q1=7(CS), q2=5(Green), q3=6(Yellow).
+        backtab[21] = 0x1000 | 2 | (7 << 3) | (5 << 6) | (2 << 9) | (1 << 13);
+        // Solid GRAM card 0 at (row 2, col 2) with white fg (7).
+        backtab[42] = 0x0800 | 7;
+        // Edge card at bottom-right (row 11, col 19) to exercise scroll clipping.
+        backtab[239] = 0x0800 | 3;
+
+        stic.start_vblank();
+        stic.write(0x20, 0, true);
+        let _ = stic.read(0x21, true); // Color Stack mode
+        stic.write(0x28, 1, true); // CS0 = Blue
+        stic.write(0x2C, 4, true); // Border = Dark Green
+        stic.write(0x30, 3, true); // delay_x = 3
+        stic.write(0x31, 2, true); // delay_y = 4 half-lines
+        stic.write(0x32, 0x03, true); // mask_left + mask_top
+
+        // Single interacting + visible MOB 0 behind background at (row 2, col 2) -> (16+3, 32+4).
+        stic.write(0, (8 + 16) | 0x0100 | 0x0200, true);
+        stic.write(8, 8 + 16, true);
+        stic.write(16, 0x2000 | 0x0800 | 2, true); // behind_bg, GRAM card 0, Red
+
+        stic.end_vblank();
+        stic.render_frame(&backtab, &grom, &gram);
+
+        // Top border and masked left/top strips must be border color (4).
+        assert_eq!(&stic.framebuffer()[0..4], &palette::rgba(4));
+        let masked_px = ((BORDER_Y_OUT + 4) * WIDTH + BORDER_X_OUT + 2) * 4;
+        assert_eq!(&stic.framebuffer()[masked_px..masked_px + 4], &palette::rgba(4));
+        // Colored squares top-left quadrant at (8+3=11, 16+4=20) -> Red (2), doubled horizontally.
+        let cs_px = ((BORDER_Y_OUT + 20) * WIDTH + BORDER_X_OUT + 11 * 2) * 4;
+        assert_eq!(&stic.framebuffer()[cs_px..cs_px + 4], &palette::rgba(2));
+        assert_eq!(&stic.framebuffer()[cs_px + 4..cs_px + 8], &palette::rgba(2));
+        // MOB 0 behind foreground GRAM card 0: collides with BG (bit 8), pixel stays White (7).
+        assert_eq!(stic.regs[0x18] & 0x0100, 0x0100);
+        let mob_px = ((BORDER_Y_OUT + 36) * WIDTH + BORDER_X_OUT + 19 * 2) * 4;
+        assert_eq!(&stic.framebuffer()[mob_px..mob_px + 4], &palette::rgba(7));
     }
 }
