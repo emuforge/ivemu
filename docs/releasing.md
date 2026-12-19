@@ -44,7 +44,7 @@ Published files (with `<prefix>` = `ivemu-<commit>` on `main` or `ivemu` on a st
 Every published artifact carries a GitHub build provenance attestation verifiable with:
 
 ```sh
-gh attestation verify <file> --repo emuforge/ivemu
+gh attestation verify <file> --repo emuforge/ivemu --signer-repo emuforge/forge
 ```
 
 `ivemu --version` prints the version and commit the binary was built from.

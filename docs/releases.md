@@ -3,6 +3,17 @@
 Versioned release notes for ivemu. Per-game test results live in the
 [compatibility database](https://emuforge.org/emulators/ivemu/compatibility/).
 
+## 0.1.1
+
+The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.
+
+- **Smaller downloads:** the Linux programs, libraries and AppImages have no debug information. CI keeps
+  it apart, for reading crash reports.
+- **Every button has a default key,** also one that a gamepad does not have.
+- **For front ends:** core interface 0.3. A page is told the exact shape of the picture, so a game in a
+  browser looks as it does in the app.
+- **The app** looks at gamepads less often while there is none, which uses less of the processor.
+
 ## 0.1.0 - Alpha baseline
 
 First alpha baseline release of ivemu, our pure-Rust Intellivision emulator core and
