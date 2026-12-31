@@ -3,6 +3,27 @@
 Versioned release notes for ivemu. Per-game test results live in the
 [compatibility database](https://emuforge.org/emulators/ivemu/compatibility/).
 
+## 0.1.2
+
+Shared `forge` runtime upgrade bringing the new standalone mini-frontend pause menu, cross-platform
+savestate handling, Android performance hints, and `wasmemu` WebAssembly runtime integration.
+
+- **Shared mini-frontend pause menu:** standalone builds on desktop and mobile now use `forge-app`'s
+  in-game pause overlay with 16-language localization (matching OS locale automatically), DPI-aware
+  landscape and portrait layouts, savestate slot cards with thumbnails, and mouse, keyboard,
+  gamepad, and touch navigation.
+- **Cross-platform savestates:** `forge-state` and `forge-app` now support section peek/skip and
+  `EMUFORG` auto-unpack for seamless savestate sharing across standalone, `emuforge` frontend,
+  `emuserver`, and `wasmemu`.
+- **Android performance hints:** picks up `forge-app`'s Android ADPF `APerformanceHint` frame-pacing
+  hints.
+- **WebAssembly and `wasmemu`:** integrates `forge`'s shared `emuforge-worker.mjs` runtime, 180 ms
+  audio ring-buffer latency cap, `soundRate` reporting on every audio packet, `wasmemu-ui.wasm`
+  overlay support, and automatic publishing to `wasmemu.emuforge.org`'s `stable` channel.
+- **Developer CLI and docs:** `ivemu-dev --help` now exits cleanly with status 0, `tools/check.sh`
+  runs the `bins` verification step, and documentation covers the full emuforge ecosystem
+  (`emuforge` frontend, `emuserver`, and `wasmemu`).
+
 ## 0.1.1
 
 The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.
