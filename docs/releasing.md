@@ -92,5 +92,5 @@ LIBC=musl ../forge/release/check-linux.sh ivemu target/release-linux-musl/dist "
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, docs check, cargo-deny) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `ios: true`, `windows: true`, plus Linux x86-64 glibc, Android arm64, and WebAssembly) |
-| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml`: attaches `ci-report.json` to the release, posts a Discord build summary, and dispatches a site/hub rebuild |
+| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, bins, docs check, cargo-deny) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `ios: true`, `windows: true`, plus Linux x86-64 glibc, Android arm64, and WebAssembly) |
+| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml`: attaches `ci-report.json` to the release, posts a Discord build summary, and dispatches refreshes of `hub`, `wasmemu`, and `emuforge.org` |

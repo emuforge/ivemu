@@ -16,11 +16,16 @@ how it is tested with
 work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - `docs/status.md` says what works, `docs/features.md` which features there are,
-  and `ROADMAP.md` what comes next. Keep all of `docs/` (`overview.md`, `README.md`,
-  `using.md`, `status.md`, `features.md`, `development.md`, `releasing.md`, `releases.md`,
-  `architecture.md`, `savestates.md`, `how-it-was-made.md`, and `hw/*.md`) in sync with
-  code changes in the same piece of work, and update `docs/releases.md` on `main` before
-  cutting any version tag.
+  `docs/using.md` how to run and configure it, `docs/releasing.md` what CI builds,
+  `docs/savestates.md` the savestate layout, `docs/releases.md` the release notes
+  for every version tag, and `ROADMAP.md` what comes next. Keep all of `docs/`
+  (`overview.md`, `README.md`, `using.md`, `status.md`, `features.md`,
+  `development.md`, `releasing.md`, `releases.md`, `architecture.md`,
+  `performance.md`, `savestates.md`, `how-it-was-made.md`, and `hw/*.md`) in sync
+  with code changes in the same piece of work (no HTML, no em dashes, no per-game
+  compatibility counts, verified with `forge-docs check .`), and update
+  `docs/releases.md` on `main` before cutting any version tag
+  ([documentation](https://github.com/emuforge/harness/blob/main/guides/documentation.md)).
 - `ATTRIBUTION.md` names what this derives from. Nothing is ported before its
   license was checked and it is there. The base is source code and a test, and
   its project is not contacted.
@@ -90,7 +95,9 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 
 - What knows no console and the next emulator needs is made in forge or the
   harness, in the same piece of work, and not here.
-- `tools/check.sh` MUST pass before every push. Say which checks ran, and which
-  did not.
+- Commit each milestone as it is built once its tests pass. Never squash or
+  bundle unrelated changes into a single commit.
+- `tools/check.sh` (format, clippy, tests, bins, licenses, markdown) MUST pass
+  before every push. Say which checks ran, and which did not.
 - Documentation and comments describe what is there, without diaries.
 - No AI attribution lines in commits. No comparison with another project.

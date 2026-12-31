@@ -14,14 +14,29 @@ mod compare;
 
 use ivemu_core::{Console, Controller, Disc, HEIGHT, Input, Settings, WIDTH};
 
+const USAGE: &str = "\
+usage: ivemu-dev <command> [args...]
+commands:
+  survey <dir> [frames]     run all games in dir and summarize video + EXEC calls
+  inspect <rom> [frames]    detailed header, ISR, EXEC call, and screen report for one ROM
+  run <rom> [frames]        run frames and report timing (us/frame) and hashes
+  reload <rom> [frames]     verify savestate roundtrip determinism
+  verify <rom> [frames]     verify stepped vs normal frame execution equality
+  core <rom> [frames]       benchmark pure core frame rate
+";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        usage();
+        eprint!("{USAGE}");
         return ExitCode::FAILURE;
     }
 
     match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         "survey" => cmd_survey(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "reload" => cmd_reload(&args[1..]),
@@ -47,23 +62,10 @@ fn main() -> ExitCode {
         #[cfg(feature = "firmware")]
         "fw-probe-gram" => compare::cmd_fw_probe_gram(&args[1..]),
         _ => {
-            usage();
+            eprint!("{USAGE}");
             ExitCode::FAILURE
         }
     }
-}
-
-fn usage() {
-    eprintln!(
-        "usage: ivemu-dev <command> [args...]\n\
-         commands:\n\
-         \x20 survey <dir> [frames]     run all games in dir and summarize video + EXEC calls\n\
-         \x20 inspect <rom> [frames]    detailed header, ISR, EXEC call, and screen report for one ROM\n\
-         \x20 run <rom> [frames]        run frames and report timing (us/frame) and hashes\n\
-         \x20 reload <rom> [frames]     verify savestate roundtrip determinism\n\
-         \x20 verify <rom> [frames]     verify stepped vs normal frame execution equality\n\
-         \x20 core <rom> [frames]       benchmark pure core frame rate"
-    );
 }
 
 fn script_input(frame: usize) -> Input {

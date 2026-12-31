@@ -25,7 +25,7 @@ Per-game test results belong strictly in the
 | App | Crate | State |
 |---|---|---|
 | Standalone app | `apps/ivemu` | Implemented on `forge-app`: Linux (x86-64/arm64, glibc/musl), universal macOS, Windows x86-64, Android arm64, iOS arm64; 16-way analog disc, live P1/P2 swap, `L2`-held 3x4 keypad overlay, 10 savestate slots, fast forward, default-built extras (`palettes` including custom `.pal`, `overscan`, `audio_filter`) |
-| Libretro and `forge-c` core | `apps/ivemu-libretro` | Implemented: dual-export dynamic library (`retro_*` + `emuforge_*` v0.2 ABI) with bundled Intellivision controller SVG/layout assets |
+| Libretro and `forge-c` core | `apps/ivemu-libretro` | Implemented: dual-export dynamic library (`retro_*` + `forge-c` C ABI `emuforge_*`) with bundled Intellivision controller SVG/layout assets |
 | WebAssembly core | `apps/ivemu-wasm` | Implemented: zero-import `wasm32-unknown-unknown` core via `forge-wasm` |
 | Compatibility lab | `apps/ivemu-lab` | Implemented on `forge-sweep`: unattended sweeps, `steady` determinism checks, and compatibility batch packing |
 | Developer CLI | `apps/ivemu-dev` | Implemented: `inspect` (`--backtab`, `--script`, `--trace-play`, `--shot`), `reload`, `verify`, `core`, `survey`, plus opt-in `--features firmware` (`identify-firmware`, `compare`, `fw-sweep`, `fw-diff`, `fw-grom`, `fw-snap`) |
